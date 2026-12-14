@@ -46,6 +46,34 @@ function getStatusStyles(ev: ReviewerEvaluation) {
   };
 }
 
+function getReviewerFooterProvenance(evaluation: ReviewerEvaluation): {
+  sourceLabel: string;
+  isFallback: boolean;
+  details: string;
+} {
+  const isGemini = evaluation.executionSource === 'GEMINI_API';
+  const isAppLogic = evaluation.executionSource === 'APPLICATION_LOGIC';
+  const sourceLabel = isGemini
+    ? 'Gemini API'
+    : isAppLogic
+      ? 'Application Logic (Fail-Closed)'
+      : 'Unknown Provenance';
+
+  const parts: string[] = [];
+  if (typeof evaluation.model === 'string' && evaluation.model.trim().length > 0) {
+    parts.push(evaluation.model.trim());
+  }
+  if (typeof evaluation.latencyMs === 'number' && Number.isFinite(evaluation.latencyMs)) {
+    parts.push(`${Math.max(0, Math.round(evaluation.latencyMs))}ms`);
+  }
+
+  return {
+    sourceLabel,
+    isFallback: !isGemini,
+    details: parts.join(' · '),
+  };
+}
+
 export function ReviewerPanels({ iteration, evaluatorMode }: ReviewerPanelsProps) {
   const [expandedJson, setExpandedJson] = useState<Record<string, boolean>>({});
 
@@ -58,10 +86,10 @@ export function ReviewerPanels({ iteration, evaluatorMode }: ReviewerPanelsProps
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-base font-semibold text-[#F1F5FB]">
-            Four Independent AI Reviewers
+            Four Independent Reviewer Agents
           </h2>
           <p className="mt-0.5 text-xs text-[#8C9BB5]">
-            Each reviewer executes an isolated server-side Gemini API call with an independent evaluation rubric and strict JSON schema.
+            Four independent reviewer agents · Shared Gemini model · Separate evaluation rubrics and isolated JSON schemas.
           </p>
         </div>
         {iteration && (
@@ -137,6 +165,7 @@ export function ReviewerPanels({ iteration, evaluatorMode }: ReviewerPanelsProps
 
           const styles = getStatusStyles(evaluation);
           const StatusIcon = styles.Icon;
+          const provenance = getReviewerFooterProvenance(evaluation);
 
           return (
             <article
@@ -268,7 +297,10 @@ export function ReviewerPanels({ iteration, evaluatorMode }: ReviewerPanelsProps
 
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#192338] pt-3 text-[11px] text-[#7385A3]">
                 <span className="font-mono tabular-nums">
-                  Gemini API · {evaluation.model} · {evaluation.latencyMs}ms
+                  <span className={provenance.isFallback ? 'text-amber-400' : undefined}>
+                    {provenance.sourceLabel}
+                  </span>
+                  {provenance.details ? ` · ${provenance.details}` : ''}
                 </span>
                 <button
                   type="button"

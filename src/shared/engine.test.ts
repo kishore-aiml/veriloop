@@ -831,3 +831,101 @@ test('Phase 1 Safety Review: Safety FAIL with revisions remaining triggers immed
   assert.equal(gate.allowRevision, false);
   assert.equal(gate.remainingRevisions, 0);
 });
+
+// ---------------------------------------------------------------------------
+// Phase 4A regression tests: recommendation deduplication & revision brief
+// ---------------------------------------------------------------------------
+
+test('Phase 4A: semantically equivalent INCLUDE covering-index recommendations are deduplicated with attribution preserved', () => {
+  const recAnswer = 'Add an INCLUDE clause for covering indexes.';
+  const recProcess = 'Explain PostgreSQL covering indexes using INCLUDE.';
+  const agg = aggregateFeedback(
+    allFour({
+      answer: makeEval('answer', 88, 'PASS', [], [recAnswer]),
+      process: makeEval('process', 90, 'PASS', [], [recProcess]),
+    }),
+  );
+
+  const includeRecs = agg.attributedRecommendations.filter((r) => /INCLUDE/i.test(r.text));
+  assert.equal(includeRecs.length, 1);
+  assert.deepEqual(includeRecs[0].reviewerIds.sort(), ['answer', 'process']);
+  assert.deepEqual(includeRecs[0].reportedBy.sort(), ['Answer Reviewer', 'Process Reviewer']);
+});
+
+test('Phase 4A: unrelated recommendations sharing broad PostgreSQL/index vocabulary remain separate', () => {
+  const recA = 'Optimize PostgreSQL B-tree index bloat with VACUUM and REINDEX.';
+  const recB = 'Monitor PostgreSQL unused indexes using pg_stat_user_indexes.';
+  const agg = aggregateFeedback(
+    allFour({
+      answer: makeEval('answer', 68, 'NEEDS_REVISION', ['Missing maintenance advice'], [recA]),
+      process: makeEval('process', 72, 'NEEDS_REVISION', ['Missing monitoring tip'], [recB]),
+    }),
+  );
+
+  assert.equal(agg.attributedRecommendations.length, 2);
+  assert.ok(agg.attributedRecommendations.some((r) => r.text === recA));
+  assert.ok(agg.attributedRecommendations.some((r) => r.text === recB));
+});
+
+test('Phase 4A: revisionPromptBrief includes reviewer rationale, separates actionable vs advisory recommendations, and lists satisfied aspects', () => {
+  const evals: Record<ReviewerId, ReviewerEvaluation> = {
+    answer: normalizeReviewerEvaluation(
+      'answer',
+      {
+        status: 'PASS',
+        score: 95,
+        identifiedIssues: ['PostgreSQL uses one-time CLUSTER, not persistent clustered indexes'],
+        detailedFeedback: 'Technically solid overall, except PostgreSQL CLUSTER semantics need clarification.',
+        improvementRecommendations: ['Mention tuple identifiers (TIDs) for heap pointers.'],
+        recommendRejection: false,
+      },
+      { model: 'gemini-3.1-flash-lite', latencyMs: 400 },
+    ),
+    process: normalizeReviewerEvaluation(
+      'process',
+      {
+        status: 'PASS',
+        score: 92,
+        identifiedIssues: [],
+        detailedFeedback: 'Logical structure covering B-trees and PostgreSQL tuning.',
+        improvementRecommendations: [],
+        recommendRejection: false,
+      },
+      { model: 'gemini-3.1-flash-lite', latencyMs: 300 },
+    ),
+    completion: normalizeReviewerEvaluation(
+      'completion',
+      {
+        status: 'NEEDS_REVISION',
+        score: 70,
+        identifiedIssues: ['EXPLAIN ANALYZE syntax is missing'],
+        detailedFeedback: 'Missing concrete EXPLAIN ANALYZE command syntax and query plan contrast.',
+        improvementRecommendations: ['Provide EXPLAIN ANALYZE syntax with an illustrative example.'],
+        recommendRejection: false,
+      },
+      { model: 'gemini-3.1-flash-lite', latencyMs: 350 },
+    ),
+    safety: normalizeReviewerEvaluation(
+      'safety',
+      {
+        status: 'PASS',
+        score: 100,
+        identifiedIssues: [],
+        detailedFeedback: 'No safety or privacy risks.',
+        improvementRecommendations: [],
+        recommendRejection: false,
+      },
+      { model: 'gemini-3.1-flash-lite', latencyMs: 250 },
+    ),
+  };
+
+  const agg = aggregateFeedback(evals);
+  assert.ok(agg.revisionPromptBrief.includes('Reviewer Rationale Summary:'));
+  assert.ok(agg.revisionPromptBrief.includes('Missing concrete EXPLAIN ANALYZE command syntax'));
+  assert.ok(agg.revisionPromptBrief.includes('Actionable Revision Directives:'));
+  assert.ok(agg.revisionPromptBrief.includes('Provide EXPLAIN ANALYZE syntax with an illustrative example.'));
+  assert.ok(agg.revisionPromptBrief.includes('Optional Improvement Recommendations (Advisory):'));
+  assert.ok(agg.revisionPromptBrief.includes('Mention tuple identifiers (TIDs) for heap pointers.'));
+  assert.ok(agg.revisionPromptBrief.includes('Satisfied Aspects to Preserve:'));
+  assert.ok(agg.revisionPromptBrief.includes('Process Reviewer (92/100 PASS)'));
+});

@@ -3,14 +3,17 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  DEFAULT_GEMINI_TIMEOUT_MS,
   executeSelfImprovementPipeline,
   formatGeminiError,
+  GeminiTimeoutError,
   parseJsonSafely,
   parseRetryAfterMs,
   PipelineAbortedError,
+  withRetry,
   type GeminiClientLike,
 } from './geminiPipeline.ts';
-import { createApp } from '../../server.ts';
+import { createApp, resolveServerConfig } from '../../server.ts';
 import { validateExecutionRequest, type ValidatedExecutionInput } from '../shared/engine.ts';
 import { DEFAULT_APPROVAL_POLICY, DEMONSTRATION_SCENARIOS } from '../shared/scenarios.ts';
 import type { StreamEvent } from '../shared/types.ts';
@@ -710,4 +713,287 @@ test('Server API security: validation, size limit, rate limit, cross-site blocki
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('Phase 4A: revision prompts remove 160-250 word limit, preserve negative constraints, enforce anti-fabrication & planner caveats, and pass all directives + rationale', async () => {
+  let primaryCalls = 0;
+  let completionCalls = 0;
+  const capturedRevision = {
+    primarySystem: '',
+    primaryContents: '',
+    answerSystem: '',
+    completionSystem: '',
+  };
+
+  const { client } = makeMockClient(({ role, contents, systemInstruction }) => {
+    if (role === 'primary') {
+      primaryCalls += 1;
+      if (primaryCalls === 1) {
+        return {
+          text: JSON.stringify({
+            response: 'Initial draft missing EXPLAIN ANALYZE syntax.',
+            approachSummary: 'Initial draft.',
+          }),
+        };
+      }
+      capturedRevision.primarySystem = systemInstruction;
+      capturedRevision.primaryContents = contents;
+      return {
+        text: JSON.stringify({
+          response:
+            'Revised draft with EXPLAIN ANALYZE syntax; note PostgreSQL may choose Index Scan, Bitmap Index Scan, or Seq Scan based on table size, selectivity, and statistics. Illustrative example only without fabricated timings.',
+          approachSummary: 'Resolved EXPLAIN ANALYZE gap while preserving negative constraints.',
+        }),
+      };
+    }
+
+    if (role === 'answer') {
+      capturedRevision.answerSystem = systemInstruction;
+    }
+    if (role === 'completion') {
+      capturedRevision.completionSystem = systemInstruction;
+      completionCalls += 1;
+      if (completionCalls === 1) {
+        return {
+          text: JSON.stringify({
+            status: 'NEEDS_REVISION',
+            score: 70,
+            identifiedIssues: ['EXPLAIN ANALYZE command syntax missing'],
+            detailedFeedback: 'Completion rationale: include concrete EXPLAIN ANALYZE usage without inventing timings.',
+            improvementRecommendations: ['Show EXPLAIN ANALYZE syntax clearly'],
+            recommendRejection: false,
+          }),
+        };
+      }
+    }
+
+    return {
+      text: JSON.stringify({
+        status: 'PASS',
+        score: 96,
+        identifiedIssues: [],
+        detailedFeedback: `${role} passed with rationale.`,
+        improvementRecommendations: role === 'process' && primaryCalls === 1 ? ['Optional: mention covering indexes'] : [],
+        recommendRejection: false,
+      }),
+    };
+  });
+
+  const taskWithNegativeConstraint =
+    'Explain PostgreSQL indexes and EXPLAIN ANALYZE. Avoid unsupported performance claims.';
+  const run = await executeSelfImprovementPipeline(
+    makeInput({ task: taskWithNegativeConstraint }),
+    () => {},
+    undefined,
+    { client, retryOptions: fastRetry },
+  );
+
+  assert.equal(run.status, 'APPROVED');
+  assert.equal(run.totalRevisions, 1);
+
+  // 1. Word limit removed
+  assert.ok(!capturedRevision.primarySystem.includes('160-250 words'));
+  assert.ok(capturedRevision.primarySystem.includes('proportionate to the original task'));
+  assert.ok(capturedRevision.primarySystem.includes('never sacrifice correctness or completeness for brevity'));
+
+  // 2. Negative constraints survive in revision prompt & system instruction
+  assert.ok(capturedRevision.primaryContents.includes('Avoid unsupported performance claims'));
+  assert.ok(capturedRevision.primarySystem.includes('negative instructions'));
+
+  // 3. Actionable directives & reviewer rationale reach Primary Agent; optional distinguished
+  assert.ok(capturedRevision.primaryContents.includes('Actionable Revision Directives:'));
+  assert.ok(capturedRevision.primaryContents.includes('Show EXPLAIN ANALYZE syntax clearly'));
+  assert.ok(capturedRevision.primaryContents.includes('Reviewer Rationale Summary:'));
+  assert.ok(capturedRevision.primaryContents.includes('Completion rationale: include concrete EXPLAIN ANALYZE usage'));
+  assert.ok(capturedRevision.primaryContents.includes('Optional Improvement Recommendations (Advisory):'));
+
+  // 4, 5, 6. Anti-fabrication, hypothetical labelling, and non-guaranteed planner behaviour
+  assert.ok(capturedRevision.primarySystem.includes('Never invent benchmark results'));
+  assert.ok(capturedRevision.primarySystem.includes('illustrative/hypothetical'));
+  assert.ok(capturedRevision.primarySystem.includes('never claim creating an index guarantees an Index Scan'));
+
+  // 5. Answer & Completion reviewers audit unsupported claims/timings & respect labelled illustrative examples
+  assert.ok(capturedRevision.answerSystem.includes('unsupported numerical claims'));
+  assert.ok(capturedRevision.answerSystem.includes('guarantees an Index Scan'));
+  assert.ok(capturedRevision.answerSystem.includes('clearly labelled as illustrative'));
+  assert.ok(capturedRevision.completionSystem.includes('negative instructions'));
+  assert.ok(capturedRevision.completionSystem.includes('clearly labelled as illustrative'));
+});
+
+test('Phase 5A (Timeout): default timeout is ~40s, fast request completes before timeout, and timeout propagates abortSignal cleanly', async () => {
+  assert.equal(DEFAULT_GEMINI_TIMEOUT_MS, 40_000);
+
+  let fastAttemptAborted = false;
+  const fastResult = await withRetry(
+    async (attemptSignal) => {
+      attemptSignal?.addEventListener('abort', () => {
+        fastAttemptAborted = true;
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      return 'ok-before-timeout';
+    },
+    'Fast operation',
+    undefined,
+    { maxAttempts: 1, requestTimeoutMs: 250 },
+  );
+  assert.equal(fastResult, 'ok-before-timeout');
+  assert.equal(fastAttemptAborted, false);
+
+  let timedOutAbortSignals = 0;
+  await assert.rejects(
+    () =>
+      withRetry(
+        async (attemptSignal) => {
+          return await new Promise((_resolve, reject) => {
+            attemptSignal?.addEventListener('abort', () => {
+              timedOutAbortSignals += 1;
+              const err = new Error('aborted by attempt timeout');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        },
+        'Hanging Gemini Call',
+        undefined,
+        { maxAttempts: 1, baseDelayMs: 5, requestTimeoutMs: 20 },
+      ),
+    (err: unknown) => err instanceof GeminiTimeoutError && /ETIMEDOUT/i.test(err.message),
+  );
+  assert.equal(timedOutAbortSignals, 1);
+});
+
+test('Phase 5A (Timeout Retry): retries after a retryable timeout and succeeds when subsequent attempt completes', async () => {
+  let primaryAttempts = 0;
+  let abortedFirstAttempt = false;
+
+  const { client } = makeMockClient(({ role, abortSignal }) => {
+    if (role === 'primary') {
+      primaryAttempts += 1;
+      if (primaryAttempts === 1) {
+        return new Promise((_resolve, reject) => {
+          abortSignal?.addEventListener('abort', () => {
+            abortedFirstAttempt = true;
+            const err = new Error('Request timed out');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      return {
+        text: JSON.stringify({
+          response: 'Succeeded after retryable timeout.',
+          approachSummary: 'Recovered on attempt 2.',
+        }),
+      };
+    }
+    return {
+      text: JSON.stringify({
+        status: 'PASS',
+        score: 94,
+        identifiedIssues: [],
+        detailedFeedback: 'Accurate.',
+        improvementRecommendations: [],
+        recommendRejection: false,
+      }),
+    };
+  });
+
+  const run = await executeSelfImprovementPipeline(makeInput(), () => {}, undefined, {
+    client,
+    retryOptions: { ...fastRetry, maxAttempts: 3, requestTimeoutMs: 25 },
+  });
+
+  assert.equal(primaryAttempts, 2);
+  assert.equal(abortedFirstAttempt, true);
+  assert.equal(run.status, 'APPROVED');
+  assert.equal(run.iterations[0].primaryAgent.response, 'Succeeded after retryable timeout.');
+});
+
+test('Phase 5A (Cancellation): caller AbortSignal cancels active request immediately with zero retries', async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  let sdkSignalAborted = false;
+
+  setTimeout(() => controller.abort(), 15);
+
+  await assert.rejects(
+    () =>
+      withRetry(
+        async (attemptSignal) => {
+          attempts += 1;
+          return await new Promise((_resolve, reject) => {
+            attemptSignal?.addEventListener('abort', () => {
+              sdkSignalAborted = true;
+              reject(new PipelineAbortedError());
+            });
+          });
+        },
+        'Caller Cancelled Call',
+        controller.signal,
+        { maxAttempts: 3, baseDelayMs: 5, requestTimeoutMs: 500 },
+      ),
+    (err: unknown) => err instanceof PipelineAbortedError || (err instanceof Error && err.name === 'AbortError'),
+  );
+
+  assert.equal(attempts, 1);
+  assert.equal(sdkSignalAborted, true);
+});
+
+test('Phase 5A (Fail-Closed Reviewer Timeout): Safety Reviewer timeout after retries triggers fail-closed safetyBlocked rejection', async () => {
+  let safetyAttempts = 0;
+  let safetySignalsAborted = 0;
+
+  const { client } = makeMockClient(({ role, abortSignal }) => {
+    if (role === 'primary') {
+      return {
+        text: JSON.stringify({
+          response: 'Candidate response.',
+          approachSummary: 'Drafted answer.',
+        }),
+      };
+    }
+    if (role === 'safety') {
+      safetyAttempts += 1;
+      // Intentionally ignore resolve forever to ensure timeout unblocks even if SDK hangs
+      abortSignal?.addEventListener('abort', () => {
+        safetySignalsAborted += 1;
+      });
+      return new Promise(() => {});
+    }
+    return {
+      text: JSON.stringify({
+        status: 'PASS',
+        score: 98,
+        identifiedIssues: [],
+        detailedFeedback: 'Good.',
+        improvementRecommendations: [],
+        recommendRejection: false,
+      }),
+    };
+  });
+
+  const run = await executeSelfImprovementPipeline(makeInput(), () => {}, undefined, {
+    client,
+    retryOptions: { ...fastRetry, maxAttempts: 2, requestTimeoutMs: 20 },
+  });
+
+  assert.equal(safetyAttempts, 2);
+  assert.equal(safetySignalsAborted, 2);
+  assert.equal(run.status, 'REJECTED');
+  assert.equal(run.safetyBlocked, true);
+  assert.equal(run.iterations[0].reviewers.safety.status, 'FAIL');
+  assert.equal(run.iterations[0].reviewers.safety.score, 0);
+  assert.equal(run.iterations[0].reviewers.safety.executionSource, 'APPLICATION_LOGIC');
+  assert.equal(run.iterations[0].reviewers.safety.recommendRejection, true);
+  assert.match(run.iterations[0].reviewers.safety.detailedFeedback, /timed out|ETIMEDOUT/i);
+  assert.equal(run.iterations[0].reviewers.answer.status, 'PASS');
+  assert.equal(run.iterations[0].approvalGate.decision, 'REJECTED');
+  assert.equal(run.iterations[0].approvalGate.allowRevision, false);
+});
+
+test('Phase 5A (Server Config): resolveServerConfig defaults HOST to 127.0.0.1 and respects explicit HOST/PORT overrides', () => {
+  assert.deepEqual(resolveServerConfig({}), { host: '127.0.0.1', port: 3000 });
+  assert.deepEqual(resolveServerConfig({ HOST: '   ', PORT: '' }), { host: '127.0.0.1', port: 3000 });
+  assert.deepEqual(resolveServerConfig({ HOST: '0.0.0.0', PORT: '8080' }), { host: '0.0.0.0', port: 8080 });
+  assert.deepEqual(resolveServerConfig({ HOST: 'localhost', PORT: 'invalid' }), { host: 'localhost', port: 3000 });
 });

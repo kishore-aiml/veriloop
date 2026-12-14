@@ -482,7 +482,53 @@ function buildGroup(kind: IssueGroupKind, members: WorkingIssue[], extra: { titl
   };
 }
 
-function mergeRecommendations(evaluations: ReviewerEvaluation[]): AttributedRecommendation[] {
+const RECOMMENDATION_FRAMING_WORDS = new Set(
+  ('add adding explain explaining clarify clarifying mention mentioning brief briefly note noting consider considering ' +
+    'provide providing use using feature clause detail details please ensure make also slightly clearly tip ' +
+    'recommendation recommend suggest suggestion section about regarding context')
+    .split(' ')
+    .map(stemWord),
+);
+
+function tokenizeRecommendationConcepts(text: string): TokenInfo {
+  const tokens = new Set<string>();
+  const surface = new Map<string, string>();
+  const rawWords = text.match(/[A-Za-z0-9]+(?:\.[0-9]+)*/g) ?? [];
+  for (const rawWord of rawWords) {
+    const lower = rawWord.toLowerCase();
+    if (STOPWORDS.has(lower)) continue;
+    if (lower.length < 2 && !/\d/.test(lower)) continue;
+    const isUppercaseTechnical =
+      rawWord.length >= 2 &&
+      rawWord === rawWord.toUpperCase() &&
+      /[A-Z]/.test(rawWord);
+    const stem = stemWord(lower);
+    if (!isUppercaseTechnical && RECOMMENDATION_FRAMING_WORDS.has(stem)) {
+      continue;
+    }
+    const key = isUppercaseTechnical ? `kw:${rawWord}` : stem;
+    tokens.add(key);
+    if (!surface.has(key)) surface.set(key, rawWord);
+  }
+  return { tokens, surface };
+}
+
+function recommendationsMatch(a: TokenInfo, b: TokenInfo): boolean {
+  if (a.tokens.size === 0 || b.tokens.size === 0) return false;
+  const shared = [...a.tokens].filter((t) => b.tokens.has(t));
+  if (shared.length < 2) return false;
+  const minSize = Math.min(a.tokens.size, b.tokens.size);
+  const unionSize = a.tokens.size + b.tokens.size - shared.length;
+  const containment = shared.length / minSize;
+  const jaccard = unionSize > 0 ? shared.length / unionSize : 0;
+  return containment >= 0.75 && jaccard >= 0.6;
+}
+
+interface MergedRecommendationItem extends AttributedRecommendation {
+  isActionable: boolean;
+}
+
+function mergeRecommendationsDetailed(evaluations: ReviewerEvaluation[]): MergedRecommendationItem[] {
   const verdictRank: Record<ReviewerStatus, number> = { FAIL: 0, NEEDS_REVISION: 1, PASS: 2 };
   const prioritised = [...evaluations].sort((a, b) => {
     const ca = isExplicitSafetyRejection(a) ? 0 : 1;
@@ -493,21 +539,23 @@ function mergeRecommendations(evaluations: ReviewerEvaluation[]): AttributedReco
     return REVIEWER_ORDER.indexOf(a.reviewerId) - REVIEWER_ORDER.indexOf(b.reviewerId);
   });
 
-  const merged: Array<{ text: string; info: TokenInfo; ids: ReviewerId[] }> = [];
+  const merged: Array<{ text: string; info: TokenInfo; ids: ReviewerId[]; isActionable: boolean }> = [];
   for (const ev of prioritised) {
+    const reviewerActionable = ev.status !== 'PASS' || ev.reviewerId === 'safety';
     for (const rec of ev.improvementRecommendations) {
-      const info = tokenizeIssue(rec);
+      const info = tokenizeRecommendationConcepts(rec);
       const normalized = rec.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
       if (!normalized) continue;
       const existing = merged.find(
         (m) =>
           m.text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() === normalized ||
-          matchTexts(m.info, info, 0.85, 0.75).matched,
+          recommendationsMatch(m.info, info),
       );
       if (existing) {
         if (!existing.ids.includes(ev.reviewerId)) existing.ids.push(ev.reviewerId);
+        if (reviewerActionable) existing.isActionable = true;
       } else {
-        merged.push({ text: rec, info, ids: [ev.reviewerId] });
+        merged.push({ text: rec, info, ids: [ev.reviewerId], isActionable: reviewerActionable });
       }
     }
   }
@@ -519,7 +567,16 @@ function mergeRecommendations(evaluations: ReviewerEvaluation[]): AttributedReco
       text: m.text,
       reviewerIds: m.ids,
       reportedBy: m.ids.map((id) => REVIEWER_CATALOG[id].name),
+      isActionable: m.isActionable,
     }));
+}
+
+function mergeRecommendations(evaluations: ReviewerEvaluation[]): AttributedRecommendation[] {
+  return mergeRecommendationsDetailed(evaluations).map(({ text, reviewerIds, reportedBy }) => ({
+    text,
+    reviewerIds,
+    reportedBy,
+  }));
 }
 
 export function aggregateFeedback(
@@ -669,7 +726,10 @@ export function aggregateFeedback(
   groups.push(...criticalGroups.sort(bySeverity), ...confirmedGroups.sort(bySeverity), ...relatedGroups.sort(bySeverity), ...uniqueGroups.sort(bySeverity));
 
   // 4) Recommendations (de-duplicated, attribution preserved).
-  const attributedRecommendations = mergeRecommendations(evaluations);
+  const detailedRecommendations = mergeRecommendationsDetailed(evaluations);
+  const attributedRecommendations: AttributedRecommendation[] = detailedRecommendations.map(
+    ({ text, reviewerIds, reportedBy }) => ({ text, reviewerIds, reportedBy }),
+  );
   const consolidatedRecommendations = attributedRecommendations.map((r) => `${r.text} (${r.reportedBy.join(', ')})`);
 
   // 5) Summary: counts ISSUES and REVIEWERS THAT REPORTED THEM, not reviewer verdicts.
@@ -689,7 +749,7 @@ export function aggregateFeedback(
       ? `No reviewer reported any issue. ${verdictText}`
       : `${allIdentifiedIssues.length} issue${allIdentifiedIssues.length === 1 ? '' : 's'} reported by ${reportingReviewers} of ${evaluations.length} reviewers: ${criticalGroups.length} critical safety, ${confirmedGroups.length} confirmed by multiple reviewers, ${relatedGroups.length} related-theme group${relatedGroups.length === 1 ? '' : 's'}, ${uniqueGroups.length} single-reviewer. ${verdictText}`;
 
-  // 6) Revision brief: nothing is dropped.
+  // 6) Revision brief: structured, rationale-aware, nothing dropped.
   const brief: string[] = [`Consolidated Reviewer Assessment (Mean Score: ${averageScore}/100).`];
   brief.push(
     'Reviewer verdicts: ' + evaluations.map((e) => `${e.reviewerName} ${e.score}/100 ${e.status}`).join('; ') + '.',
@@ -707,9 +767,47 @@ export function aggregateFeedback(
   section('Issues confirmed by multiple reviewers:', 'CONFIRMED_COMMON');
   section('Related issues in the same category (separate problems; fix each):', 'RELATED_THEME');
   section('Issues reported by a single reviewer:', 'UNIQUE');
-  if (consolidatedRecommendations.length > 0) {
+
+  const rationaleLines = evaluations
+    .filter((ev) => {
+      const fb = ev.detailedFeedback.trim();
+      return (
+        fb.length > 0 &&
+        fb !== 'Evaluation completed without extended prose feedback.' &&
+        (ev.status !== 'PASS' || ev.identifiedIssues.length > 0 || ev.improvementRecommendations.length > 0)
+      );
+    })
+    .map((ev) => `- (${ev.reviewerName}) ${shorten(ev.detailedFeedback.trim(), 260)}`);
+  if (rationaleLines.length > 0) {
+    brief.push('', 'Reviewer Rationale Summary:', ...rationaleLines);
+  }
+
+  const actionableDirectives = detailedRecommendations.filter((r) => r.isActionable);
+  const optionalDirectives = detailedRecommendations.filter((r) => !r.isActionable);
+
+  if (actionableDirectives.length > 0) {
     brief.push('', 'Actionable Revision Directives:');
-    for (const rec of consolidatedRecommendations) brief.push(`- ${rec}`);
+    for (const rec of actionableDirectives) {
+      brief.push(`- ${rec.text} (${rec.reportedBy.join(', ')})`);
+    }
+  }
+  if (optionalDirectives.length > 0) {
+    brief.push('', 'Optional Improvement Recommendations (Advisory):');
+    for (const rec of optionalDirectives) {
+      brief.push(`- ${rec.text} (${rec.reportedBy.join(', ')})`);
+    }
+  }
+
+  const satisfiedReviewers = evaluations.filter(
+    (ev) => ev.status === 'PASS' && ev.identifiedIssues.length === 0,
+  );
+  if (satisfiedReviewers.length > 0) {
+    brief.push('', 'Satisfied Aspects to Preserve:');
+    for (const ev of satisfiedReviewers) {
+      brief.push(
+        `- ${ev.reviewerName} (${ev.score}/100 PASS): ${shorten(ev.detailedFeedback.trim(), 180)}`,
+      );
+    }
   }
 
   return {

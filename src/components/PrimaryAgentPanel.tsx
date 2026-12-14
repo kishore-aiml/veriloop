@@ -25,6 +25,18 @@ export function PrimaryAgentPanel({
   const latest = iterations[iterations.length - 1] ?? null;
   const canCompare =
     iterations.length > 1 && Boolean(initial?.primaryAgent) && Boolean(latest?.primaryAgent);
+  const initialMeanScore = initial?.aggregatedFeedback?.averageScore;
+  const latestMeanScore = latest?.aggregatedFeedback?.averageScore;
+  const hasScoreComparison =
+    iterations.length >= 2 &&
+    typeof initialMeanScore === 'number' &&
+    Number.isFinite(initialMeanScore) &&
+    typeof latestMeanScore === 'number' &&
+    Number.isFinite(latestMeanScore);
+  const scoreDelta = hasScoreComparison
+    ? Math.round((latestMeanScore - initialMeanScore) * 10) / 10
+    : 0;
+  const formattedScoreDelta = scoreDelta > 0 ? `+${scoreDelta}` : String(scoreDelta);
 
   return (
     <section
@@ -89,6 +101,32 @@ export function PrimaryAgentPanel({
           )}
         </div>
       </div>
+
+      {hasScoreComparison && latest && (
+        <div
+          aria-label="Revision score improvement summary"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#1E2E4A] bg-[#0B101B] px-3.5 py-2.5 text-xs font-mono tabular-nums"
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#CBD5E7]">
+            <span>Iteration 1: {initialMeanScore}/100</span>
+            <span>
+              Iteration {latest.iterationNumber}: {latestMeanScore}/100
+            </span>
+          </div>
+          <span
+            className={`font-semibold ${
+              scoreDelta > 0
+                ? 'text-emerald-400'
+                : scoreDelta < 0
+                  ? 'text-red-400'
+                  : 'text-[#9AA9C2]'
+            }`}
+          >
+            {scoreDelta < 0 ? 'Score Change' : 'Improvement'}: {formattedScoreDelta}{' '}
+            {Math.abs(scoreDelta) === 1 ? 'point' : 'points'}
+          </span>
+        </div>
+      )}
 
       {evaluatorMode && (
         <p className="mt-3 rounded-md border border-blue-500/25 bg-blue-950/20 px-3.5 py-2.5 text-xs text-[#C7D7F2]">

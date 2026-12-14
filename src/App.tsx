@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEvaluationRunner } from './hooks/useEvaluationRunner.ts';
+import { isWalkthroughRevisionStepDone } from './hooks/evaluationController.ts';
 import { computeRunAnalytics } from './shared/engine.ts';
 import { PipelineProgress } from './components/PipelineProgress.tsx';
 import { TaskConsole } from './components/TaskConsole.tsx';
@@ -89,11 +90,13 @@ export default function App() {
     activeTimeline,
     liveMeta,
     error,
+    historyError,
     health,
     healthStatus,
     startRun,
     cancelRun,
     clearHistory,
+    dismissHistoryError,
   } = useEvaluationRunner();
 
   const analytics = computeRunAnalytics(runs);
@@ -106,7 +109,7 @@ export default function App() {
     : 0;
   const hasAggregator = Boolean(currentIterationDraft?.aggregatedFeedback);
   const hasGate = Boolean(currentIterationDraft?.approvalGate);
-  const hasRevision = activeIterations.length > 1;
+  const hasRevisionStepComplete = isWalkthroughRevisionStepDone({ activeIterations });
   const hasCompletedRun = runs.length > 0;
   const hasExecutionFailure =
     !isRunning && (stage === 'FAILED' || Boolean(error) || Boolean(selectedRun?.errorMessage));
@@ -117,7 +120,7 @@ export default function App() {
     { label: '3. 4 Independent Reviewers', done: completedReviewersCount === 4 },
     { label: '4. Feedback Aggregator', done: hasAggregator },
     { label: '5. Approval Gate Verdict', done: hasGate },
-    { label: '6. Revision Cycle (if needed)', done: hasRevision || (hasGate && currentIterationDraft?.approvalGate?.decision === 'APPROVED') },
+    { label: '6. Revision Cycle (if needed)', done: hasRevisionStepComplete },
     { label: '7. Audit History Stored', done: hasCompletedRun },
   ];
 
@@ -274,7 +277,7 @@ export default function App() {
 
         {/* Main Scrollable Viewport */}
         <main className="flex-1 px-4 py-5 sm:px-6 lg:px-8 max-w-[1440px] w-full mx-auto space-y-5">
-          {/* Error Banner */}
+          {/* Error Banners */}
           {error && (
             <div
               role="alert"
@@ -285,6 +288,29 @@ export default function App() {
                 <p className="font-semibold text-red-300">Pipeline Execution Error</p>
                 <p className="mt-1 leading-relaxed">{error}</p>
               </div>
+            </div>
+          )}
+
+          {historyError && (
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-3 rounded-lg border border-amber-500/45 bg-amber-950/30 p-4 text-xs text-amber-100"
+            >
+              <div className="flex items-start gap-3">
+                <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold text-amber-300">History Sync Error</p>
+                  <p className="mt-1 leading-relaxed">{historyError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={dismissHistoryError}
+                aria-label="Dismiss history error"
+                className="rounded p-1 text-amber-300/80 hover:bg-amber-900/40 hover:text-amber-200"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
             </div>
           )}
 

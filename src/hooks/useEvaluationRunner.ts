@@ -6,6 +6,7 @@ import type {
 } from '../shared/types.ts';
 import {
   cancelEvaluationRun,
+  clearEvaluationHistory,
   executeEvaluationRun,
   type ExecutionRequestParams,
   type LiveIterationDraft,
@@ -60,6 +61,7 @@ function createInitialState(): RunnerStateSnapshot {
     liveTimeline: [],
     liveMeta: null,
     error: initialSelected?.errorMessage ?? null,
+    historyError: null,
   };
 }
 
@@ -169,6 +171,7 @@ export function useEvaluationRunner() {
         selectedRunId: runId,
         viewSource: 'history',
         error: found?.errorMessage ?? null,
+        historyError: null,
         stage: found ? (found.errorMessage ? 'FAILED' : 'COMPLETED') : prev.stage,
         selectedIterationIdx: found ? Math.max(0, found.iterations.length - 1) : prev.selectedIterationIdx,
       };
@@ -180,26 +183,11 @@ export function useEvaluationRunner() {
   }, []);
 
   const clearHistory = useCallback(async () => {
-    saveStoredRuns([]);
-    setState((prev) => ({
-      ...prev,
-      runs: [],
-      selectedRunId: null,
-      viewSource: 'live',
-      liveIterations: [],
-      liveTimeline: [],
-      liveMeta: null,
-      error: null,
-      stage: prev.isRunning ? prev.stage : 'IDLE',
-      stageMessage: prev.isRunning
-        ? prev.stageMessage
-        : 'History cleared. Ready for a new evaluation run.',
-    }));
-    try {
-      await fetch('/api/runs', { method: 'DELETE' });
-    } catch {
-      // Ignore network error on clear
-    }
+    await clearEvaluationHistory(controllerCtxRef.current!);
+  }, []);
+
+  const dismissHistoryError = useCallback(() => {
+    setState((prev) => ({ ...prev, historyError: null }));
   }, []);
 
   const selectedRun: RunRecord | null =
@@ -253,10 +241,12 @@ export function useEvaluationRunner() {
     activeTimeline,
     liveMeta: state.liveMeta,
     error: state.error,
+    historyError: state.historyError,
     health,
     healthStatus,
     startRun,
     cancelRun,
     clearHistory,
+    dismissHistoryError,
   };
 }

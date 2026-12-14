@@ -304,11 +304,24 @@ export async function createApp(options: CreateAppOptions = {}) {
   return app;
 }
 
+export function resolveServerConfig(env: NodeJS.ProcessEnv = process.env): {
+  host: string;
+  port: number;
+} {
+  const parsedPort = Number(env.PORT);
+  const port =
+    Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+      ? parsedPort
+      : 3000;
+  const host = (env.HOST ?? '').trim() || '127.0.0.1';
+  return { host, port };
+}
+
 async function startServer() {
   const app = await createApp();
-  const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`VeriLoop server running on http://0.0.0.0:${port}`);
+  const { host, port } = resolveServerConfig();
+  app.listen(port, host, () => {
+    console.log(`VeriLoop server running on http://${host}:${port}`);
   });
 }
 

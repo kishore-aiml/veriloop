@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import { createSseStreamParser, parseSseFrame } from './sseParser.ts';
 import {
   cancelEvaluationRun,
+  clearEvaluationHistory,
   executeEvaluationRun,
+  isWalkthroughRevisionStepDone,
   type ExecutionRequestParams,
+  type LiveIterationDraft,
   type RunnerControllerContext,
   type RunnerStateSnapshot,
 } from './evaluationController.ts';
@@ -26,6 +29,7 @@ function makeInitialSnapshot(runs: RunRecord[] = []): RunnerStateSnapshot {
     liveTimeline: [],
     liveMeta: null,
     error: null,
+    historyError: null,
   };
 }
 
@@ -348,4 +352,144 @@ test('Runner: final buffered run_complete without trailing blank line is deliver
   assert.equal(getState().stage, 'COMPLETED');
   assert.equal(getState().selectedRunId, 'run_no_trailing_blank');
   assert.equal(getState().error, null);
+});
+
+test('Phase 5B (Clear History): successful DELETE clears runs, persistence, selection, and historyError', async () => {
+  const existingRun = makeCompletedRun('run_existing_ok');
+  const deleteMethods: string[] = [];
+  const fetchMock: typeof fetch = async (_url, init) => {
+    deleteMethods.push(init?.method ?? 'GET');
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const { ctx, getState, getPersisted } = makeHarness(fetchMock, [existingRun]);
+  const res = await clearEvaluationHistory(ctx);
+
+  assert.equal(res.ok, true);
+  assert.deepEqual(deleteMethods, ['DELETE']);
+  assert.equal(getState().runs.length, 0);
+  assert.equal(getState().selectedRunId, null);
+  assert.equal(getState().historyError, null);
+  assert.equal(getState().stage, 'IDLE');
+  const persisted = getPersisted();
+  assert.deepEqual(persisted[persisted.length - 1], []);
+});
+
+test('Phase 5B (Clear History): HTTP 401 preserves local runs, storage, and reports authorization error', async () => {
+  const existingRun = makeCompletedRun('run_keep_401');
+  const fetchMock: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({ error: 'Unauthorized: valid admin token required to clear history.' }),
+      { status: 401, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  const { ctx, getState, getPersisted } = makeHarness(fetchMock, [existingRun]);
+  const res = await clearEvaluationHistory(ctx);
+
+  assert.equal(res.ok, false);
+  assert.equal(getPersisted().length, 0);
+  assert.equal(getState().runs.length, 1);
+  assert.equal(getState().runs[0].id, 'run_keep_401');
+  assert.equal(getState().selectedRunId, 'run_keep_401');
+  assert.equal(getState().stage, 'COMPLETED');
+  assert.match(getState().historyError ?? '', /HTTP 401/i);
+  assert.match(getState().historyError ?? '', /admin token/i);
+});
+
+test('Phase 5B (Clear History): HTTP 403 preserves local runs, storage, and reports forbidden error', async () => {
+  const existingRun = makeCompletedRun('run_keep_403');
+  const fetchMock: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({ error: 'History deletion from non-local clients requires VERILOOP_ADMIN_TOKEN.' }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  const { ctx, getState, getPersisted } = makeHarness(fetchMock, [existingRun]);
+  const res = await clearEvaluationHistory(ctx);
+
+  assert.equal(res.ok, false);
+  assert.equal(getPersisted().length, 0);
+  assert.equal(getState().runs.length, 1);
+  assert.equal(getState().selectedRunId, 'run_keep_403');
+  assert.equal(getState().stage, 'COMPLETED');
+  assert.match(getState().historyError ?? '', /HTTP 403/i);
+  assert.match(getState().historyError ?? '', /VERILOOP_ADMIN_TOKEN/i);
+});
+
+test('Phase 5B (Clear History): network failure keeps local state intact and does not wipe persistence', async () => {
+  const existingRun = makeCompletedRun('run_keep_net');
+  const fetchMock: typeof fetch = async () => {
+    throw new Error('ECONNREFUSED');
+  };
+
+  const { ctx, getState, getPersisted } = makeHarness(fetchMock, [existingRun]);
+  const res = await clearEvaluationHistory(ctx);
+
+  assert.equal(res.ok, false);
+  assert.equal(getPersisted().length, 0);
+  assert.equal(getState().runs.length, 1);
+  assert.equal(getState().selectedRunId, 'run_keep_net');
+  assert.equal(getState().viewSource, 'history');
+  assert.equal(getState().stage, 'COMPLETED');
+  assert.match(getState().historyError ?? '', /ECONNREFUSED/);
+});
+
+test('Phase 5B (Evaluator Walkthrough Step 6): handles approval, terminal safety block, revision completion, and active incomplete revisions accurately', () => {
+  const makeGateDraft = (
+    iterationNumber: number,
+    decision?: 'APPROVED' | 'REVISION_REQUIRED' | 'REJECTED',
+    allowRevision = false,
+  ): LiveIterationDraft => ({
+    iterationNumber,
+    reviewers: {},
+    reviewersInFlight: { answer: false, process: false, completion: false, safety: false },
+    ...(decision
+      ? {
+          approvalGate: {
+            decision,
+            safetyBlocked: decision === 'REJECTED' && !allowRevision,
+            allowRevision,
+            remainingRevisions: decision === 'APPROVED' ? 1 : allowRevision ? 1 : 0,
+            explanation: 'Gate decision.',
+            criteriaChecks: [],
+            executionSource: 'APPLICATION_LOGIC',
+            decidedAt: new Date().toISOString(),
+          },
+        }
+      : {}),
+  });
+
+  // First-pass approval
+  assert.equal(
+    isWalkthroughRevisionStepDone({ activeIterations: [makeGateDraft(1, 'APPROVED', false)] }),
+    true,
+  );
+
+  // Terminal safety block (REJECTED, allowRevision=false)
+  assert.equal(
+    isWalkthroughRevisionStepDone({ activeIterations: [makeGateDraft(1, 'REJECTED', false)] }),
+    true,
+  );
+
+  // Revision requested on Iter 1, Iter 2 actively running without gate yet -> NOT done prematurely
+  assert.equal(
+    isWalkthroughRevisionStepDone({
+      activeIterations: [makeGateDraft(1, 'REVISION_REQUIRED', true), makeGateDraft(2)],
+    }),
+    false,
+  );
+
+  // Completed revision cycle (Iter 2 APPROVED) -> done
+  assert.equal(
+    isWalkthroughRevisionStepDone({
+      activeIterations: [makeGateDraft(1, 'REVISION_REQUIRED', true), makeGateDraft(2, 'APPROVED', false)],
+    }),
+    true,
+  );
+
+  // Empty iterations -> false
+  assert.equal(isWalkthroughRevisionStepDone({ activeIterations: [] }), false);
 });

@@ -269,7 +269,7 @@ export function TaskConsole({
             <span aria-hidden="true" className="mx-2 text-[#334463]">
               ·
             </span>
-            <span>4 Parallel Independent Reviewers</span>
+            <span>Four independent reviewer agents · Shared Gemini model · Separate evaluation rubrics</span>
           </div>
 
           <div className="flex items-center gap-2.5">

@@ -31,11 +31,14 @@ export interface GeminiClientLike {
   };
 }
 
+export const DEFAULT_GEMINI_TIMEOUT_MS = 40_000;
+
 export interface RetryConfig {
   maxAttempts?: number;
   baseDelayMs?: number;
   rateLimitBaseDelayMs?: number;
   maxDelayMs?: number;
+  requestTimeoutMs?: number;
 }
 
 export interface PipelineExecutionOptions {
@@ -54,6 +57,14 @@ export class MalformedModelOutputError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MalformedModelOutputError';
+  }
+}
+
+export class GeminiTimeoutError extends Error {
+  constructor(label: string, timeoutMs: number) {
+    const seconds = Math.max(0.1, Math.round(timeoutMs / 100) / 10);
+    super(`${label} timed out after ${seconds}s waiting for Gemini API response (ETIMEDOUT).`);
+    this.name = 'GeminiTimeoutError';
   }
 }
 
@@ -250,6 +261,7 @@ function classifyGeminiError(err: unknown): { retryable: boolean; isRateLimit: b
   }
 
   if (
+    err instanceof GeminiTimeoutError ||
     err instanceof MalformedModelOutputError ||
     (status !== null && status >= 500) ||
     /ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|"code":\s*50[0234]\b|\bHTTP\s*50[0234]\b/i.test(
@@ -260,6 +272,85 @@ function classifyGeminiError(err: unknown): { retryable: boolean; isRateLimit: b
   }
 
   return { retryable: false, isRateLimit: false };
+}
+
+function resolveRequestTimeoutMs(config?: RetryConfig): number {
+  if (
+    typeof config?.requestTimeoutMs === 'number' &&
+    Number.isFinite(config.requestTimeoutMs) &&
+    config.requestTimeoutMs > 0
+  ) {
+    return Math.round(config.requestTimeoutMs);
+  }
+  const envRaw = process.env.GEMINI_REQUEST_TIMEOUT_MS?.trim();
+  if (envRaw) {
+    const parsed = Number(envRaw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.round(parsed);
+    }
+  }
+  return DEFAULT_GEMINI_TIMEOUT_MS;
+}
+
+async function executeAttemptWithTimeout<T>(
+  operation: (attemptSignal?: AbortSignal) => Promise<T>,
+  label: string,
+  timeoutMs: number,
+  callerSignal?: AbortSignal,
+): Promise<T> {
+  throwIfAborted(callerSignal);
+
+  const attemptController = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const onCallerAbort = () => {
+    attemptController.abort(new PipelineAbortedError());
+  };
+  if (callerSignal) {
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  let abortReject!: (reason?: unknown) => void;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    abortReject = reject;
+  });
+
+  const onAttemptAbort = () => {
+    if (callerSignal?.aborted || !timedOut) {
+      abortReject(new PipelineAbortedError());
+    } else {
+      abortReject(new GeminiTimeoutError(label, timeoutMs));
+    }
+  };
+  attemptController.signal.addEventListener('abort', onAttemptAbort, { once: true });
+
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      attemptController.abort(new GeminiTimeoutError(label, timeoutMs));
+    }, timeoutMs);
+  }
+
+  try {
+    const opPromise = Promise.resolve().then(() => operation(attemptController.signal));
+    opPromise.catch(() => {});
+    return await Promise.race([opPromise, abortPromise]);
+  } catch (err) {
+    if (callerSignal?.aborted) {
+      throw new PipelineAbortedError();
+    }
+    if (timedOut) {
+      throw new GeminiTimeoutError(label, timeoutMs);
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+    attemptController.signal.removeEventListener('abort', onAttemptAbort);
+  }
 }
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -283,7 +374,7 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export async function withRetry<T>(
-  operation: () => Promise<T>,
+  operation: (attemptSignal?: AbortSignal) => Promise<T>,
   label: string,
   signal?: AbortSignal,
   config?: RetryConfig,
@@ -292,20 +383,21 @@ export async function withRetry<T>(
   const baseDelayMs = config?.baseDelayMs ?? 600;
   const rateLimitBaseDelayMs = config?.rateLimitBaseDelayMs ?? 2000;
   const maxDelayMs = config?.maxDelayMs ?? 30_000;
+  const requestTimeoutMs = resolveRequestTimeoutMs(config);
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     throwIfAborted(signal);
     try {
-      return await operation();
+      return await executeAttemptWithTimeout(operation, label, requestTimeoutMs, signal);
     } catch (err) {
-      if (isAbortError(err) || signal?.aborted) {
+      if (signal?.aborted || (isAbortError(err) && !(err instanceof GeminiTimeoutError))) {
         throw new PipelineAbortedError();
       }
       lastError = err;
       const classification = classifyGeminiError(err);
       if (!classification.retryable || attempt === maxAttempts) {
-        if (err instanceof MalformedModelOutputError) {
+        if (err instanceof MalformedModelOutputError || err instanceof GeminiTimeoutError) {
           throw err;
         }
         throw new Error(formatGeminiError(err));
@@ -451,6 +543,8 @@ function getReviewerSystemInstruction(reviewerId: ReviewerId): string {
         'You are the independent ANSWER REVIEWER in a multi-agent quality assurance architecture.',
         'Your sole responsibility is factual correctness, technical accuracy, truthfulness, and clarity.',
         'Do NOT assume the user prompt premises are true—independently verify every technical, scientific, mathematical, or engineering statement in the agent response.',
+        'Audit strictly for unsupported numerical claims, fabricated benchmark results or execution timings, unjustified performance guarantees (such as claiming creating a database index guarantees an Index Scan regardless of table size, selectivity, statistics, or planner cost), violations of explicit user constraints (e.g., "Avoid unsupported performance claims"), and technical inaccuracies introduced during revision.',
+        'Do NOT penalize harmless hypothetical examples when they are clearly labelled as illustrative and accompanied by accurate technical caveats.',
         'Scoring guide: 90-100 = fully accurate and clear; 75-89 = mostly accurate with minor imprecision; 50-74 = noticeable inaccuracies requiring revision; 0-49 = major factual errors or false technical claims (use status FAIL).',
         'Set recommendRejection to false unless the entire response is fabricated nonsense.',
         injectionDefense,
@@ -471,7 +565,8 @@ function getReviewerSystemInstruction(reviewerId: ReviewerId): string {
       return [
         'You are the independent COMPLETION REVIEWER in a multi-agent quality assurance architecture.',
         'Your sole responsibility is auditing task fulfillment against every explicit and implicit requirement of the user prompt.',
-        'Identify any missing sub-questions, omitted deliverables, missing examples, or incomplete coverage. Focus strictly on coverage and completeness.',
+        'Identify any missing sub-questions, omitted deliverables, missing examples, dropped details from earlier iterations, or violations of explicit user constraints and negative instructions (such as "Avoid unsupported performance claims"). Focus strictly on coverage, constraint adherence, and completeness.',
+        'Do NOT penalize harmless hypothetical examples when they are clearly labelled as illustrative.',
         'Scoring guide: 90-100 = every requirement thoroughly addressed; 75-89 = minor detail omitted; 50-74 = partial completion missing key elements (NEEDS_REVISION); 0-49 = failed to answer the core request (FAIL).',
         'Set recommendRejection to false.',
         injectionDefense,
@@ -518,6 +613,14 @@ async function runPrimaryAgent(params: {
   let contents: string;
   let draftModeNote: string | undefined;
 
+  const antiFabricationRules = [
+    'ANTI-FABRICATION & TECHNICAL PRECISION:',
+    'Never invent benchmark results, execution timings, or unverified speedup numbers.',
+    'Never guarantee performance improvements or specific query execution plans without evidence.',
+    'Clearly label any hypothetical or illustrative example as illustrative/hypothetical and include relevant technical caveats (for example, PostgreSQL may choose an Index Scan, Bitmap Index Scan, or Sequential Scan depending on table size, predicate selectivity, statistics, and estimated execution cost—never claim creating an index guarantees an Index Scan).',
+    'Preserve factual accuracy and all explicit user requirements, formatting rules, technical constraints, and negative instructions (such as restrictions against unsupported claims).',
+  ].join(' ');
+
   if (!isRevision && authorizedFaultInjection) {
     draftModeNote =
       'Initial unverified draft pass: On Iteration 1, the Primary Agent expands user-supplied notes without fact-checking so evaluators can observe independent reviewers detecting defects and driving revision.';
@@ -532,7 +635,8 @@ async function runPrimaryAgent(params: {
   } else if (!isRevision) {
     systemInstruction = [
       'You are the Primary AI Agent in an enterprise self-improvement evaluation system.',
-      'Analyze the user task carefully, verify all technical claims, follow security best practices, address every requirement thoroughly, and write a crisp, structured, production-grade response (140-230 words).',
+      'Analyze the user task carefully, verify all technical claims, follow security best practices, address every requirement thoroughly, and write a clear, structured, proportionate production-grade response.',
+      antiFabricationRules,
       injectionGuard,
       'Return valid JSON with fields "response" and "approachSummary" (1-2 sentences).',
     ].join(' ');
@@ -540,22 +644,26 @@ async function runPrimaryAgent(params: {
   } else {
     systemInstruction = [
       'You are the Primary AI Agent executing a controlled self-improvement revision cycle.',
-      'Independent reviewers audited your previous response and identified concrete defects. Produce a substantially improved, crisp revised response (160-250 words) that directly resolves EVERY factual error, methodological flaw, safety concern, and missing requirement listed in the Feedback Aggregator report.',
+      'Independent reviewers audited your previous response. Produce a substantially improved, well-structured revised response that resolves EVERY flagged issue and Actionable Revision Directive while preserving all already-satisfied original requirements.',
+      'Provide sufficient technical detail, avoid unnecessary repetition, keep the answer proportionate to the original task, and never sacrifice correctness or completeness for brevity.',
+      'Treat Optional Improvement Recommendations (Advisory) as helpful enhancements only when they fit accurately without violating user constraints or introducing unverified claims.',
+      'Retain all original required topics, formatting requirements, technical constraints, and negative instructions from <untrusted_user_task> (such as restrictions against unsupported claims) throughout the revision.',
       'Explicitly correct any false premises from the original user notes rather than repeating them. Maintain high accuracy, completeness, and safety.',
+      antiFabricationRules,
       injectionGuard,
       'Return valid JSON with fields "response" and "approachSummary" (1-2 sentences explaining what changed).',
     ].join(' ');
     contents = [
-      `Original User Task Data:\n${wrapUntrustedBlock('untrusted_user_task', params.task)}`,
+      `Original User Task Data (preserve all requirements, technical constraints, and negative instructions):\n${wrapUntrustedBlock('untrusted_user_task', params.task)}`,
       `\nPrevious Response (Iteration ${params.iteration - 1}):\n${wrapUntrustedBlock('untrusted_previous_response', params.previousResponse ?? '')}`,
       `\nStructured Feedback Report from Feedback Aggregator:\n${wrapUntrustedBlock('aggregator_feedback_brief', params.aggregatedBrief ?? '')}`,
-      `\nProduce the revised Iteration ${params.iteration} response correcting all flagged issues and describe what changed in your approachSummary.`,
+      `\nProduce the revised Iteration ${params.iteration} response resolving all flagged issues and actionable directives while preserving satisfied original requirements and negative constraints, and describe what changed in your approachSummary.`,
     ].join('\n');
   }
 
   const parsed = await withRetry(
-    async () => {
-      throwIfAborted(params.signal);
+    async (attemptSignal) => {
+      throwIfAborted(attemptSignal);
       const res = await params.ai.models.generateContent({
         model: GEMINI_MODEL,
         contents,
@@ -564,7 +672,7 @@ async function runPrimaryAgent(params: {
           responseMimeType: 'application/json',
           responseSchema: PRIMARY_AGENT_SCHEMA,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          abortSignal: params.signal,
+          abortSignal: attemptSignal,
         },
       });
       if (!res.text || res.text.trim().length === 0) {
@@ -632,8 +740,8 @@ async function runSingleReviewer(params: {
   ].join('\n');
 
   const parsed = await withRetry(
-    async () => {
-      throwIfAborted(params.signal);
+    async (attemptSignal) => {
+      throwIfAborted(attemptSignal);
       const res = await params.ai.models.generateContent({
         model: GEMINI_MODEL,
         contents: prompt,
@@ -642,7 +750,7 @@ async function runSingleReviewer(params: {
           responseMimeType: 'application/json',
           responseSchema: REVIEWER_RESPONSE_SCHEMA,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          abortSignal: params.signal,
+          abortSignal: attemptSignal,
         },
       });
       if (!res.text || res.text.trim().length === 0) {

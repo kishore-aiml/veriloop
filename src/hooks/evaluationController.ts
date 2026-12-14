@@ -49,6 +49,7 @@ export interface RunnerStateSnapshot {
   liveTimeline: ExecutionEvent[];
   liveMeta: LiveRunMeta | null;
   error: string | null;
+  historyError?: string | null;
 }
 
 export interface RunnerControllerContext {
@@ -219,6 +220,84 @@ export function cancelEvaluationRun(ctx: RunnerControllerContext): void {
   }));
 }
 
+export function isWalkthroughRevisionStepDone(params: {
+  activeIterations: LiveIterationDraft[];
+}): boolean {
+  const latest = params.activeIterations[params.activeIterations.length - 1];
+  const gate = latest?.approvalGate;
+  if (!gate) return false;
+  return (
+    gate.decision === 'APPROVED' ||
+    (gate.decision === 'REJECTED' && gate.allowRevision === false)
+  );
+}
+
+export async function clearEvaluationHistory(
+  ctx: RunnerControllerContext,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const response = await ctx.fetchImpl('/api/runs', { method: 'DELETE' });
+    if (!response.ok) {
+      let serverDetail = '';
+      try {
+        const body = (await response.json()) as { error?: unknown };
+        if (typeof body?.error === 'string' && body.error.trim().length > 0) {
+          serverDetail = body.error.trim();
+        }
+      } catch {
+        // Ignore non-JSON error body
+      }
+
+      let message: string;
+      if (response.status === 401) {
+        message = serverDetail
+          ? `Server rejected history deletion (HTTP 401): ${serverDetail} Local history was kept to match the server.`
+          : 'Server rejected history deletion (HTTP 401): Admin authorization is required. Local history was kept to match the server.';
+      } else if (response.status === 403) {
+        message = serverDetail
+          ? `History deletion forbidden (HTTP 403): ${serverDetail} Local history was kept to match the server.`
+          : 'History deletion forbidden (HTTP 403): Remote or cross-origin history clearing is disabled. Local history was kept to match the server.';
+      } else {
+        message = serverDetail
+          ? `Failed to clear server history (HTTP ${response.status}): ${serverDetail} Local history was kept.`
+          : `Failed to clear server history (HTTP ${response.status}). Local history was kept to match the server.`;
+      }
+
+      ctx.updateState((prev) => ({
+        ...prev,
+        historyError: message,
+      }));
+      return { ok: false, error: message };
+    }
+  } catch (err) {
+    const detail = err instanceof Error && err.message ? err.message : 'Network error';
+    const message = `Failed to reach the server to clear history (${detail}). Local history was kept to stay consistent with the server.`;
+    ctx.updateState((prev) => ({
+      ...prev,
+      historyError: message,
+    }));
+    return { ok: false, error: message };
+  }
+
+  ctx.persistRuns([]);
+  ctx.updateState((prev) => ({
+    ...prev,
+    runs: [],
+    selectedRunId: null,
+    viewSource: 'live',
+    liveIterations: prev.isRunning ? prev.liveIterations : [],
+    liveTimeline: prev.isRunning ? prev.liveTimeline : [],
+    liveMeta: prev.isRunning ? prev.liveMeta : null,
+    error: null,
+    historyError: null,
+    stage: prev.isRunning ? prev.stage : 'IDLE',
+    stageMessage: prev.isRunning
+      ? prev.stageMessage
+      : 'History cleared. Ready for a new evaluation run.',
+  }));
+  return { ok: true };
+}
+
 export async function executeEvaluationRun(
   ctx: RunnerControllerContext,
   params: ExecutionRequestParams,
@@ -240,6 +319,7 @@ export async function executeEvaluationRun(
     viewSource: 'live',
     isRunning: true,
     error: null,
+    historyError: null,
     stage: 'PRIMARY_AGENT',
     stageMessage: 'Connecting to server-side Gemini evaluation pipeline...',
     currentIterationNum: 1,
