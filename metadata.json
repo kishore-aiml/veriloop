@@ -1,0 +1,6 @@
+{
+  "name": "VeriLoop",
+  "description": "AI Agent Self-Improvement System with Four Independent Reviewers, Structured Feedback Aggregation, and Controlled Approval Gate.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
