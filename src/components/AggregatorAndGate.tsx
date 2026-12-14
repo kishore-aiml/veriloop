@@ -144,9 +144,7 @@ export function AggregatorAndGate({
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                                   <span className="font-semibold text-[#EDF2FA]">
-                                    {group.kind === 'RELATED_THEME' || group.kind === 'UNIQUE'
-                                      ? group.title
-                                      : 'Reported issue'}
+                                    {group.title || 'Reported issue'}
                                   </span>
                                   <span
                                     className={`font-mono text-[11px] font-semibold ${SEVERITY_STYLE[group.severity]}`}

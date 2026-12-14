@@ -4,7 +4,8 @@ import type { ReviewerId } from '../shared/types.ts';
 
 interface SystemArchitectureViewProps {
   modelName: string;
-  apiKeyConfigured: boolean;
+  apiKeyConfigured?: boolean;
+  healthStatus?: 'loading' | 'ready' | 'unavailable';
 }
 
 const TRANSPARENCY_ROWS = [
@@ -71,6 +72,7 @@ const REVIEWER_IDS: ReviewerId[] = ['answer', 'process', 'completion', 'safety']
 export function SystemArchitectureView({
   modelName,
   apiKeyConfigured,
+  healthStatus = apiKeyConfigured === undefined ? 'loading' : 'ready',
 }: SystemArchitectureViewProps) {
   return (
     <div className="space-y-5">
@@ -90,8 +92,23 @@ export function SystemArchitectureView({
           </div>
           <div className="font-mono text-xs text-[#8C9BB5] text-right">
             <div>Model: {modelName}</div>
-            <div className={apiKeyConfigured ? 'text-emerald-400' : 'text-amber-400'}>
-              Server Key: {apiKeyConfigured ? 'Configured' : 'Awaiting Secret'}
+            <div
+              className={
+                healthStatus === 'ready' && apiKeyConfigured
+                  ? 'text-emerald-400'
+                  : healthStatus === 'loading'
+                    ? 'text-[#8C9BB5]'
+                    : 'text-amber-400'
+              }
+            >
+              Server Key:{' '}
+              {healthStatus === 'loading'
+                ? 'Checking...'
+                : healthStatus === 'unavailable'
+                  ? 'Status Unavailable'
+                  : apiKeyConfigured
+                    ? 'Configured'
+                    : 'Not Configured'}
             </div>
           </div>
         </div>
@@ -145,7 +162,7 @@ export function SystemArchitectureView({
             <ArrowDown className="lg:hidden h-4 w-4" aria-hidden="true" />
           </div>
 
-          <div className="lg:col-span-1.5 lg:col-span-1 rounded-md border border-emerald-500/35 bg-[#0B101B] p-3.5">
+          <div className="lg:col-span-1 rounded-md border border-emerald-500/35 bg-[#0B101B] p-3.5">
             <p className="font-mono text-[11px] text-emerald-400">Step 4</p>
             <p className="mt-1 text-sm font-semibold text-[#F1F5FB]">Approval Gate</p>
             <p className="mt-1 text-xs text-[#8C9BB5]">

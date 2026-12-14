@@ -39,8 +39,13 @@ export function TaskConsole({
   const handleCustomInputChange = (value: string) => {
     setTaskPrompt(value);
     setValidationError(null);
-    const matching = DEMONSTRATION_SCENARIOS.find((s) => s.taskPrompt === value);
-    if (!matching) {
+    const matching = DEMONSTRATION_SCENARIOS.find(
+      (s) => s.taskPrompt.trim() === value.trim(),
+    );
+    if (matching) {
+      setSelectedScenario(matching.id);
+      setInitialDraftMode(matching.initialDraftMode);
+    } else {
       setSelectedScenario('custom');
       setInitialDraftMode('standard');
     }
@@ -53,12 +58,14 @@ export function TaskConsole({
       setValidationError('Enter a task prompt of at least 5 characters before running.');
       return;
     }
-    const preset = DEMONSTRATION_SCENARIOS.find((s) => s.id === selectedScenario);
+    const preset = DEMONSTRATION_SCENARIOS.find(
+      (s) => s.id === selectedScenario && s.taskPrompt.trim() === trimmed,
+    );
     onExecute({
       task: trimmed,
-      scenarioId: selectedScenario,
+      scenarioId: preset ? preset.id : 'custom',
       scenarioLabel: preset ? `${preset.code}: ${preset.title}` : 'Custom Task',
-      initialDraftMode,
+      initialDraftMode: preset ? preset.initialDraftMode : 'standard',
       policy,
     });
   };

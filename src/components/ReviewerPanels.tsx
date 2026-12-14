@@ -239,16 +239,25 @@ export function ReviewerPanels({ iteration, evaluatorMode }: ReviewerPanelsProps
                 </div>
 
                 {isJsonOpen && (
-                  <pre className="mt-3 max-h-48 overflow-auto rounded-md border border-[#1D283E] bg-[#090D16] p-3 font-mono text-[11px] text-[#9BB0D1]">
+                  <pre className="mt-3 max-h-60 overflow-auto rounded-md border border-[#1D283E] bg-[#090D16] p-3 font-mono text-[11px] text-[#9BB0D1]">
                     {JSON.stringify(
                       {
+                        reviewerId: evaluation.reviewerId,
                         reviewerName: evaluation.reviewerName,
                         status: evaluation.status,
                         score: evaluation.score,
                         recommendRejection: evaluation.recommendRejection,
+                        detailedFeedback: evaluation.detailedFeedback,
                         identifiedIssues: evaluation.identifiedIssues,
+                        ...(evaluation.structuredIssues
+                          ? { structuredIssues: evaluation.structuredIssues }
+                          : {}),
                         improvementRecommendations:
                           evaluation.improvementRecommendations,
+                        model: evaluation.model,
+                        latencyMs: evaluation.latencyMs,
+                        executionSource: evaluation.executionSource,
+                        evaluatedAt: evaluation.evaluatedAt,
                       },
                       null,
                       2,

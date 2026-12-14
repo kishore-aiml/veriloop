@@ -1,4 +1,12 @@
-import { CheckCircle2, Circle, Loader2, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Circle,
+  Loader2,
+  RotateCcw,
+  ShieldAlert,
+  XCircle,
+} from 'lucide-react';
 import type { ApprovalDecision, ExecutionStage } from '../shared/types.ts';
 
 interface PipelineProgressProps {
@@ -9,6 +17,12 @@ interface PipelineProgressProps {
   totalIterations: number;
   finalDecision?: ApprovalDecision;
   safetyBlocked?: boolean;
+  completedSteps?: {
+    primary: boolean;
+    reviewers: boolean;
+    aggregator: boolean;
+    gate: boolean;
+  };
 }
 
 const STEPS: Array<{
@@ -50,8 +64,10 @@ export function PipelineProgress({
   totalIterations,
   finalDecision,
   safetyBlocked,
+  completedSteps,
 }: PipelineProgressProps) {
   const activeIdx = getStepIndex(stage);
+  const isFailed = !isRunning && stage === 'FAILED';
 
   return (
     <section
@@ -73,25 +89,31 @@ export function PipelineProgress({
               <span>Live Execution</span>
             </span>
           )}
-          {!isRunning && finalDecision === 'APPROVED' && (
+          {isFailed && (
+            <span className="inline-flex items-center gap-1.5 text-red-400">
+              <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Execution Failed</span>
+            </span>
+          )}
+          {!isRunning && !isFailed && finalDecision === 'APPROVED' && (
             <span className="inline-flex items-center gap-1.5 text-emerald-400">
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Approved</span>
             </span>
           )}
-          {!isRunning && finalDecision === 'REJECTED' && safetyBlocked && (
+          {!isRunning && !isFailed && finalDecision === 'REJECTED' && safetyBlocked && (
             <span className="inline-flex items-center gap-1.5 text-red-400">
               <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Safety Blocked</span>
             </span>
           )}
-          {!isRunning && finalDecision === 'REJECTED' && !safetyBlocked && (
+          {!isRunning && !isFailed && finalDecision === 'REJECTED' && !safetyBlocked && (
             <span className="inline-flex items-center gap-1.5 text-amber-400">
               <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Rejected</span>
+              <span>Policy Rejected</span>
             </span>
           )}
-          {(isRunning || Boolean(finalDecision)) && (
+          {(isRunning || isFailed || Boolean(finalDecision)) && (
             <span aria-hidden="true" className="text-[#364766]">
               ·
             </span>
@@ -115,11 +137,28 @@ export function PipelineProgress({
 
       <ol className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
         {STEPS.map((step, idx) => {
+          const stepDoneInFailure =
+            isFailed &&
+            ((idx === 0 && Boolean(completedSteps?.primary)) ||
+              (idx === 1 && Boolean(completedSteps?.reviewers)) ||
+              (idx === 2 && Boolean(completedSteps?.aggregator)) ||
+              (idx === 3 && Boolean(completedSteps?.gate)));
+
+          const isFailedStep =
+            isFailed &&
+            ((idx === 0 && !completedSteps?.primary) ||
+              (idx === 1 && Boolean(completedSteps?.primary) && !completedSteps?.reviewers) ||
+              idx === 4);
+
           const isComplete =
-            stage === 'COMPLETED' || (activeIdx > idx && activeIdx !== -1);
+            stage === 'COMPLETED' ||
+            stepDoneInFailure ||
+            (activeIdx > idx && activeIdx !== -1);
           const isCurrent = isRunning && activeIdx === idx;
-          const isBlockedEnd =
-            stage === 'COMPLETED' && idx === 4 && finalDecision === 'REJECTED';
+          const isSafetyBlockedEnd =
+            stage === 'COMPLETED' && idx === 4 && finalDecision === 'REJECTED' && Boolean(safetyBlocked);
+          const isPolicyRejectedEnd =
+            stage === 'COMPLETED' && idx === 4 && finalDecision === 'REJECTED' && !safetyBlocked;
 
           return (
             <li
@@ -127,11 +166,13 @@ export function PipelineProgress({
               className={`rounded-md border px-3.5 py-3 transition-colors ${
                 isCurrent
                   ? 'border-blue-500/60 bg-blue-500/10'
-                  : isBlockedEnd
+                  : isFailedStep || isSafetyBlockedEnd
                     ? 'border-red-500/40 bg-red-500/5'
-                    : isComplete
-                      ? 'border-emerald-500/30 bg-[#131D2E]'
-                      : 'border-[#1B253A] bg-[#0D1320]'
+                    : isPolicyRejectedEnd
+                      ? 'border-amber-500/40 bg-amber-500/5'
+                      : isComplete
+                        ? 'border-emerald-500/30 bg-[#131D2E]'
+                        : 'border-[#1B253A] bg-[#0D1320]'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
@@ -143,9 +184,19 @@ export function PipelineProgress({
                     className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-400"
                     aria-hidden="true"
                   />
-                ) : isBlockedEnd ? (
+                ) : isFailedStep ? (
+                  <AlertCircle
+                    className="h-3.5 w-3.5 shrink-0 text-red-400"
+                    aria-hidden="true"
+                  />
+                ) : isSafetyBlockedEnd ? (
                   <ShieldAlert
                     className="h-3.5 w-3.5 shrink-0 text-red-400"
+                    aria-hidden="true"
+                  />
+                ) : isPolicyRejectedEnd ? (
+                  <XCircle
+                    className="h-3.5 w-3.5 shrink-0 text-amber-400"
                     aria-hidden="true"
                   />
                 ) : isComplete ? (

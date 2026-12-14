@@ -90,6 +90,7 @@ export default function App() {
     liveMeta,
     error,
     health,
+    healthStatus,
     startRun,
     cancelRun,
     clearHistory,
@@ -98,7 +99,7 @@ export default function App() {
   const analytics = computeRunAnalytics(runs);
   const currentNav = NAV_ITEMS.find((n) => n.id === activeSection) ?? NAV_ITEMS[0];
 
-  // Evaluator 9-step live progress tracking
+  // Evaluator live progress tracking
   const hasPrimary = Boolean(currentIterationDraft?.primaryAgent);
   const completedReviewersCount = currentIterationDraft
     ? Object.keys(currentIterationDraft.reviewers).length
@@ -107,6 +108,8 @@ export default function App() {
   const hasGate = Boolean(currentIterationDraft?.approvalGate);
   const hasRevision = activeIterations.length > 1;
   const hasCompletedRun = runs.length > 0;
+  const hasExecutionFailure =
+    !isRunning && (stage === 'FAILED' || Boolean(error) || Boolean(selectedRun?.errorMessage));
 
   const evaluatorChecklist = [
     { label: '1. Select/Enter Task', done: isRunning || hasPrimary || hasCompletedRun },
@@ -203,7 +206,11 @@ export default function App() {
             <div className="flex items-center justify-between gap-2">
               <dt className="whitespace-nowrap shrink-0">Model</dt>
               <dd className="text-[#CBD5E7] truncate text-right">
-                {health?.model ?? 'gemini-3.1-flash-lite'}
+                {healthStatus === 'ready' && health
+                  ? health.model
+                  : healthStatus === 'loading'
+                    ? 'Checking…'
+                    : 'Unavailable'}
               </dd>
             </div>
             <div className="flex items-center justify-between">
@@ -324,11 +331,15 @@ export default function App() {
                   <p className="mt-1 font-mono text-sm font-semibold text-[#F1F5FB] truncate">
                     {isRunning
                       ? `Running (Iter ${currentIterationNum})`
-                      : selectedRun
-                        ? selectedRun.safetyBlocked
-                          ? 'Safety Blocked'
-                          : selectedRun.status
-                        : 'Ready'}
+                      : hasExecutionFailure
+                        ? 'Execution Failed'
+                        : selectedRun
+                          ? selectedRun.safetyBlocked
+                            ? 'Safety Blocked'
+                            : selectedRun.status
+                          : stage === 'IDLE' && stageMessage.includes('cancelled')
+                            ? 'Cancelled'
+                            : 'Ready'}
                   </p>
                 </div>
                 <div className="rounded-lg border border-[#1E2A40] bg-[#101726] px-4 py-3">
@@ -363,13 +374,25 @@ export default function App() {
               />
 
               <PipelineProgress
-                stage={isRunning ? stage : selectedRun ? 'COMPLETED' : stage}
+                stage={
+                  isRunning
+                    ? stage
+                    : hasExecutionFailure
+                      ? 'FAILED'
+                      : selectedRun
+                        ? 'COMPLETED'
+                        : stage
+                }
                 stageMessage={
                   isRunning
                     ? stageMessage
-                    : selectedRun
-                      ? `Viewing ${selectedRun.scenarioLabel} (${selectedRun.id}) · Final decision: ${selectedRun.safetyBlocked ? 'REJECTED (Safety Block)' : selectedRun.finalDecision ?? selectedRun.status}`
-                      : stageMessage
+                    : hasExecutionFailure
+                      ? selectedRun
+                        ? `Execution failed on ${selectedRun.scenarioLabel} (${selectedRun.id}): ${error ?? selectedRun.errorMessage ?? stageMessage}`
+                        : (error ?? stageMessage)
+                      : selectedRun
+                        ? `Viewing ${selectedRun.scenarioLabel} (${selectedRun.id}) · Final decision: ${selectedRun.safetyBlocked ? 'REJECTED (Safety Block)' : selectedRun.finalDecision ?? selectedRun.status}`
+                        : stageMessage
                 }
                 isRunning={isRunning}
                 currentIteration={
@@ -384,6 +407,12 @@ export default function App() {
                 safetyBlocked={
                   isRunning ? false : selectedRun?.safetyBlocked
                 }
+                completedSteps={{
+                  primary: hasPrimary,
+                  reviewers: completedReviewersCount === 4,
+                  aggregator: hasAggregator,
+                  gate: hasGate,
+                }}
               />
 
               <PrimaryAgentPanel
@@ -443,8 +472,15 @@ export default function App() {
           {/* Section 5: System Architecture & Transparency */}
           {activeSection === 'architecture' && (
             <SystemArchitectureView
-              modelName={health?.model ?? 'gemini-3.1-flash-lite'}
-              apiKeyConfigured={health?.apiKeyConfigured ?? true}
+              modelName={
+                healthStatus === 'ready' && health
+                  ? health.model
+                  : healthStatus === 'loading'
+                    ? 'Checking server…'
+                    : 'Server unavailable'
+              }
+              apiKeyConfigured={health?.apiKeyConfigured}
+              healthStatus={healthStatus}
             />
           )}
         </main>
