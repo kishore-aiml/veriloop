@@ -23,12 +23,18 @@ export interface ApprovalGatePolicy {
   maxRevisions: number;
 }
 
+export interface StructuredIssueInput {
+  text: string;
+  severity: IssueSeverity;
+}
+
 export interface ReviewerEvaluation {
   reviewerId: ReviewerId;
   reviewerName: string;
   status: ReviewerStatus;
   score: number;
   identifiedIssues: string[];
+  structuredIssues?: StructuredIssueInput[];
   detailedFeedback: string;
   improvementRecommendations: string[];
   recommendRejection: boolean;

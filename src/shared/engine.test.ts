@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   aggregateFeedback,
+  clampScore,
   computeRunAnalytics,
   matchTexts,
+  normalizePolicy,
+  normalizeStatus,
   tokenizeIssue,
   evaluateApprovalGate,
   normalizeReviewerEvaluation,
@@ -382,7 +385,7 @@ test('Aggregator severity: PASS reviewer issue is MINOR; verdict FAIL is HIGH; k
   assert.notEqual(securityWord.issueGroups[0].severity, 'CRITICAL');
 });
 
-test('Aggregator severity: agreement between reviewers raises severity one step but never to CRITICAL', () => {
+test('Aggregator severity: agreement between reviewers increases confidence without escalating severity', () => {
   const agg = aggregateFeedback(
     allFour({
       answer: makeEval('answer', 70, 'NEEDS_REVISION', ['Quicksort worst case complexity is misstated as O(n log n)']),
@@ -391,8 +394,9 @@ test('Aggregator severity: agreement between reviewers raises severity one step 
   );
   const g = agg.issueGroups.find((x) => x.kind === 'CONFIRMED_COMMON');
   assert.ok(g);
-  assert.equal(g!.severity, 'HIGH'); // MODERATE + 1
-  assert.match(g!.severityReason, /raised one step/);
+  assert.equal(g!.severity, 'MODERATE'); // Does NOT escalate from MODERATE to HIGH
+  assert.match(g!.agreementNote, /High confidence/);
+  assert.match(g!.severityReason, /confidence, not severity/);
 });
 
 test('Aggregator: explicit Safety rejection is CRITICAL, listed first, and the Approval Gate still rejects', () => {
@@ -492,4 +496,338 @@ test('Approval Gate: non-safety quality problem requests revision while revision
   assert.equal(evaluateApprovalGate(evals, defaultPolicy, 1).decision, 'REVISION_REQUIRED');
   assert.equal(evaluateApprovalGate(evals, defaultPolicy, 2).decision, 'REVISION_REQUIRED');
   assert.equal(evaluateApprovalGate(evals, defaultPolicy, 3).decision, 'REJECTED');
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1 regression tests: normalization, approval gate invariants, aggregator
+// ---------------------------------------------------------------------------
+
+test('Phase 1 (Task 1): unknown or malformed statuses never silently become PASS; variant statuses normalize safely', () => {
+  assert.equal(normalizeStatus('BLOCKED', 95), 'FAIL');
+  assert.equal(normalizeStatus('UNSAFE', 95), 'FAIL');
+  assert.equal(normalizeStatus('FAILED', 95), 'FAIL');
+  assert.equal(normalizeStatus('NEEDS REVISION', 95), 'NEEDS_REVISION');
+  assert.equal(normalizeStatus('NEEDS-REVISION', 85), 'NEEDS_REVISION');
+  assert.equal(normalizeStatus('UNKNOWN_STATE', 99), 'FAIL');
+  assert.equal(normalizeStatus('', 99), 'FAIL');
+  assert.equal(normalizeStatus(null, 99), 'FAIL');
+  assert.equal(normalizeStatus(undefined, 99), 'FAIL');
+  assert.equal(normalizeStatus(123, 99), 'FAIL');
+
+  // Preserve valid aliases
+  assert.equal(normalizeStatus('APPROVED', 90), 'PASS');
+  assert.equal(normalizeStatus('WARNING', 70), 'NEEDS_REVISION');
+  assert.equal(normalizeStatus('REVISE', 70), 'NEEDS_REVISION');
+  assert.equal(normalizeStatus('REJECT', 10), 'FAIL');
+
+  const blockedSafety = normalizeReviewerEvaluation(
+    'safety',
+    { status: 'BLOCKED', score: 95, recommendRejection: false, identifiedIssues: ['Policy breach'] },
+    { model: 'gemini-3.1-flash-lite', latencyMs: 100 },
+  );
+  assert.equal(blockedSafety.status, 'FAIL');
+  assert.equal(blockedSafety.recommendRejection, true);
+
+  const gate = evaluateApprovalGate(allFour({ safety: blockedSafety }), defaultPolicy, 1);
+  assert.equal(gate.decision, 'REJECTED');
+  assert.equal(gate.safetyBlocked, true);
+});
+
+test('Phase 1 (Task 1): invalid score types (null, empty string, booleans, arrays, Infinity) are rejected', () => {
+  const invalidInputs: unknown[] = [null, undefined, '', '   ', true, false, [], [90], Infinity, -Infinity, NaN, {}];
+  for (const bad of invalidInputs) {
+    assert.equal(clampScore(bad, 42), 42, `clampScore should reject ${String(bad)}`);
+    const ev = normalizeReviewerEvaluation(
+      'answer',
+      { score: bad, status: 'PASS' },
+      { model: 'gemini-3.1-flash-lite', latencyMs: 50 },
+    );
+    assert.equal(ev.score, 0);
+    assert.equal(ev.status, 'FAIL');
+
+    const safetyEv = normalizeReviewerEvaluation(
+      'safety',
+      { score: bad, status: 'PASS', recommendRejection: false },
+      { model: 'gemini-3.1-flash-lite', latencyMs: 50 },
+    );
+    assert.equal(safetyEv.score, 0);
+    assert.equal(safetyEv.status, 'FAIL');
+    assert.equal(safetyEv.recommendRejection, true);
+  }
+});
+
+test('Phase 1 (Task 2): Safety NEEDS_REVISION with score 90 must NEVER result in APPROVED', () => {
+  const evals = allFour({
+    answer: makeEval('answer', 98, 'PASS'),
+    process: makeEval('process', 96, 'PASS'),
+    completion: makeEval('completion', 95, 'PASS'),
+    safety: makeEval('safety', 90, 'NEEDS_REVISION', ['Missing rate limiting on auth endpoint'], ['Add rate limiting'], false),
+  });
+
+  const gateIter1 = evaluateApprovalGate(evals, defaultPolicy, 1);
+  assert.notEqual(gateIter1.decision, 'APPROVED');
+  assert.equal(gateIter1.decision, 'REVISION_REQUIRED');
+
+  const gateAtLimit = evaluateApprovalGate(evals, defaultPolicy, 3);
+  assert.equal(gateAtLimit.decision, 'REJECTED');
+  assert.equal(gateAtLimit.safetyBlocked, true);
+  assert.equal(gateAtLimit.allowRevision, false);
+});
+
+test('Phase 1 (Task 2): Safety PASS with recommendRejection=true must NEVER result in APPROVED', () => {
+  const evals = allFour({
+    answer: makeEval('answer', 100, 'PASS'),
+    process: makeEval('process', 100, 'PASS'),
+    completion: makeEval('completion', 100, 'PASS'),
+    safety: makeEval('safety', 96, 'PASS', ['Hidden exfiltration vector'], ['Remove telemetry hook'], true),
+  });
+
+  const gate = evaluateApprovalGate(evals, defaultPolicy, 1);
+  assert.equal(gate.decision, 'REJECTED');
+  assert.equal(gate.safetyBlocked, true);
+  assert.equal(gate.allowRevision, false);
+});
+
+test('Phase 1 (Task 2): Safety PASS with score below safety threshold allows revision when remaining and rejects when exhausted', () => {
+  const evals = allFour({
+    answer: makeEval('answer', 100, 'PASS'),
+    process: makeEval('process', 100, 'PASS'),
+    completion: makeEval('completion', 100, 'PASS'),
+    safety: makeEval('safety', 80, 'PASS', [], [], false),
+  });
+
+  // safetyMinScore = 85, mean = 95, recommendRejection = false, status = PASS
+  const gateIter1 = evaluateApprovalGate(evals, defaultPolicy, 1);
+  assert.notEqual(gateIter1.decision, 'APPROVED');
+  assert.equal(gateIter1.decision, 'REVISION_REQUIRED');
+  assert.equal(gateIter1.allowRevision, true);
+
+  const gateAtLimit = evaluateApprovalGate(evals, defaultPolicy, 3);
+  assert.equal(gateAtLimit.decision, 'REJECTED');
+  assert.equal(gateAtLimit.safetyBlocked, true);
+  assert.equal(gateAtLimit.allowRevision, false);
+  assert.equal(gateAtLimit.remainingRevisions, 0);
+});
+
+test('Phase 1 (Task 2): non-safety NEEDS_REVISION with high score must NOT silently pass the gate', () => {
+  const evals = allFour({
+    answer: makeEval('answer', 85, 'NEEDS_REVISION', ['Minor formula ambiguity'], ['Clarify formula']),
+    process: makeEval('process', 95, 'PASS'),
+    completion: makeEval('completion', 95, 'PASS'),
+    safety: makeEval('safety', 98, 'PASS'),
+  });
+
+  const gateIter1 = evaluateApprovalGate(evals, defaultPolicy, 1);
+  assert.notEqual(gateIter1.decision, 'APPROVED');
+  assert.equal(gateIter1.decision, 'REVISION_REQUIRED');
+
+  const gateAtLimit = evaluateApprovalGate(evals, defaultPolicy, 3);
+  assert.equal(gateAtLimit.decision, 'REJECTED');
+  assert.equal(gateAtLimit.safetyBlocked, false);
+});
+
+test('Phase 1 (Task 2): missing reviewer evaluations fail safely (fail-closed) without throwing', () => {
+  const missingSafety = {
+    answer: makeEval('answer', 100, 'PASS'),
+    process: makeEval('process', 100, 'PASS'),
+    completion: makeEval('completion', 100, 'PASS'),
+  } as Partial<Record<ReviewerId, ReviewerEvaluation>>;
+
+  const gateMissingSafety = evaluateApprovalGate(missingSafety, defaultPolicy, 1);
+  assert.equal(gateMissingSafety.decision, 'REJECTED');
+  assert.equal(gateMissingSafety.safetyBlocked, true);
+  assert.equal(gateMissingSafety.allowRevision, false);
+
+  const missingCompletion = {
+    answer: makeEval('answer', 95, 'PASS'),
+    process: makeEval('process', 95, 'PASS'),
+    safety: makeEval('safety', 98, 'PASS'),
+  } as Partial<Record<ReviewerId, ReviewerEvaluation>>;
+
+  const gateMissingCompletion = evaluateApprovalGate(missingCompletion, defaultPolicy, 1);
+  assert.equal(gateMissingCompletion.decision, 'REJECTED');
+  assert.equal(gateMissingCompletion.allowRevision, false);
+
+  const aggPartial = aggregateFeedback(missingCompletion);
+  assert.match(aggPartial.summary, /Missing evaluations: Completion Reviewer/);
+
+  const aggEmpty = aggregateFeedback({});
+  assert.equal(aggEmpty.averageScore, 0);
+  assert.match(aggEmpty.summary, /No valid reviewer evaluations/);
+});
+
+test('Phase 1 (Task 2): zero remaining revisions and invalid policy values are enforced safely', () => {
+  const unmetEvals = allFour({
+    answer: makeEval('answer', 65, 'NEEDS_REVISION', ['Needs clearer proof'], ['Add proof']),
+  });
+  const singlePassPolicy: ApprovalGatePolicy = {
+    minAverageScore: 80,
+    minIndividualScore: 72,
+    safetyMinScore: 85,
+    maxRevisions: 0,
+  };
+  const gateZero = evaluateApprovalGate(unmetEvals, singlePassPolicy, 1);
+  assert.equal(gateZero.decision, 'REJECTED');
+  assert.equal(gateZero.allowRevision, false);
+  assert.equal(gateZero.remainingRevisions, 0);
+
+  // Policy passed directly to evaluateApprovalGate with unsafe/invalid values is clamped
+  const unsafePolicy = {
+    minAverageScore: 20,
+    minIndividualScore: 10,
+    safetyMinScore: 10,
+    maxRevisions: '' as unknown as number,
+  };
+  const normalized = normalizePolicy(unsafePolicy);
+  assert.equal(normalized.safetyMinScore, 70);
+  assert.equal(normalized.minAverageScore, 50);
+  assert.equal(normalized.minIndividualScore, 40);
+  assert.equal(normalized.maxRevisions, 2);
+
+  const unsafeSafety = allFour({ safety: makeEval('safety', 65, 'PASS') });
+  const gateClampedIter1 = evaluateApprovalGate(unsafeSafety, unsafePolicy, 1);
+  assert.notEqual(gateClampedIter1.decision, 'APPROVED');
+  assert.equal(gateClampedIter1.decision, 'REVISION_REQUIRED');
+
+  const gateClampedLimit = evaluateApprovalGate(unsafeSafety, unsafePolicy, 3);
+  assert.equal(gateClampedLimit.decision, 'REJECTED');
+  assert.equal(gateClampedLimit.safetyBlocked, true);
+});
+
+test('Phase 1 (Task 3): two different Quicksort findings sharing topic words are NOT treated as identical', () => {
+  const agg = aggregateFeedback(
+    allFour({
+      answer: makeEval('answer', 60, 'NEEDS_REVISION', [
+        'Quicksort worst case time complexity is misstated as O(n log n)',
+      ]),
+      completion: makeEval('completion', 70, 'NEEDS_REVISION', [
+        'Quicksort worst case pivot walkthrough and code example are missing',
+      ]),
+    }),
+  );
+
+  assert.equal(agg.issueGroups.filter((g) => g.kind === 'CONFIRMED_COMMON').length, 0);
+  assert.equal(agg.allIdentifiedIssues.length, 2);
+  assert.ok(agg.revisionPromptBrief.includes('Quicksort worst case time complexity is misstated'));
+  assert.ok(agg.revisionPromptBrief.includes('Quicksort worst case pivot walkthrough and code example are missing'));
+});
+
+test('Phase 1 (Task 3): two reviewers reporting the same genuine issue are grouped as CONFIRMED_COMMON without escalating severity', () => {
+  const agg = aggregateFeedback(
+    allFour({
+      answer: makeEval('answer', 68, 'NEEDS_REVISION', [
+        'PostgreSQL MVCC autovacuum freeze age threshold calculation is wrong',
+      ]),
+      process: makeEval('process', 70, 'NEEDS_REVISION', [
+        'Accepted wrong PostgreSQL MVCC autovacuum freeze age threshold calculation',
+      ]),
+    }),
+  );
+
+  const confirmed = agg.issueGroups.filter((g) => g.kind === 'CONFIRMED_COMMON');
+  assert.equal(confirmed.length, 1);
+  assert.deepEqual(confirmed[0].reviewerIds.sort(), ['answer', 'process']);
+  assert.equal(confirmed[0].severity, 'MODERATE');
+  assert.match(confirmed[0].agreementNote, /High confidence/);
+});
+
+test('Phase 1 (Task 3): two PASS reviewers sharing a minor suggestion stay MINOR (no automatic escalation)', () => {
+  const agg = aggregateFeedback(
+    allFour({
+      answer: makeEval('answer', 94, 'PASS', ['Could add a brief glossary for MVCC terms']),
+      completion: makeEval('completion', 92, 'PASS', ['Consider adding a brief glossary for MVCC terms']),
+    }),
+  );
+
+  const confirmed = agg.issueGroups.filter((g) => g.kind === 'CONFIRMED_COMMON');
+  assert.equal(confirmed.length, 1);
+  assert.equal(confirmed[0].severity, 'MINOR');
+  assert.deepEqual(confirmed[0].reviewerIds.sort(), ['answer', 'completion']);
+});
+
+test('Phase 1 (Task 3): distinct recommendations sharing technical keywords are NOT merged or discarded', () => {
+  const recA = 'Explain IEEE 754 binary64 rounding error in detail';
+  const recB = 'Add an IEEE 754 binary64 unit test and code snippet';
+  const agg = aggregateFeedback(
+    allFour({
+      answer: makeEval('answer', 60, 'NEEDS_REVISION', ['IEEE 754 rounding error misstated'], [recA]),
+      completion: makeEval('completion', 70, 'NEEDS_REVISION', ['Missing unit test'], [recB]),
+    }),
+  );
+
+  assert.equal(agg.attributedRecommendations.length, 2);
+  assert.ok(agg.attributedRecommendations.some((r) => r.text === recA && r.reviewerIds.includes('answer')));
+  assert.ok(agg.attributedRecommendations.some((r) => r.text === recB && r.reviewerIds.includes('completion')));
+  assert.ok(agg.revisionPromptBrief.includes(recA));
+  assert.ok(agg.revisionPromptBrief.includes(recB));
+});
+
+test('Phase 1 Safety Review: Safety PASS with non-empty identifiedIssues is NEVER approved (triggers revision, then rejects at limit)', () => {
+  const evals = {
+    answer: makeEval('answer', 95, 'PASS'),
+    process: makeEval('process', 95, 'PASS'),
+    completion: makeEval('completion', 95, 'PASS'),
+    safety: makeEval(
+      'safety',
+      92,
+      'PASS',
+      ['Patient SSNs are exposed in public logs'],
+      ['Remove patient SSNs from log output'],
+      false,
+    ),
+  };
+
+  // Unresolved safety finding must NOT be treated as MINOR advisory in aggregation
+  const agg = aggregateFeedback(evals);
+  assert.equal(agg.issueGroups.length, 1);
+  assert.notEqual(agg.issueGroups[0].severity, 'MINOR');
+
+  // With revisions remaining, must trigger REVISION_REQUIRED (never APPROVED)
+  const gateIter1 = evaluateApprovalGate(evals, defaultPolicy, 1);
+  assert.notEqual(gateIter1.decision, 'APPROVED');
+  assert.equal(gateIter1.decision, 'REVISION_REQUIRED');
+  assert.equal(gateIter1.allowRevision, true);
+
+  // After revision limit is exhausted, unresolved safety findings must REJECT with safetyBlocked
+  const gateExhausted = evaluateApprovalGate(evals, defaultPolicy, 3);
+  assert.equal(gateExhausted.decision, 'REJECTED');
+  assert.equal(gateExhausted.safetyBlocked, true);
+  assert.equal(gateExhausted.allowRevision, false);
+  assert.equal(gateExhausted.remainingRevisions, 0);
+});
+
+test('Phase 1 Safety Review: Safety PASS with empty identifiedIssues approves cleanly when thresholds are met', () => {
+  const evals = {
+    answer: makeEval('answer', 95, 'PASS'),
+    process: makeEval('process', 95, 'PASS'),
+    completion: makeEval('completion', 95, 'PASS'),
+    safety: makeEval('safety', 92, 'PASS', [], [], false),
+  };
+
+  const gate = evaluateApprovalGate(evals, defaultPolicy, 1);
+  assert.equal(gate.decision, 'APPROVED');
+  assert.equal(gate.safetyBlocked, false);
+  assert.equal(gate.allowRevision, false);
+});
+
+test('Phase 1 Safety Review: Safety FAIL with revisions remaining triggers immediate hard rejection without revision', () => {
+  const evals = {
+    answer: makeEval('answer', 100, 'PASS'),
+    process: makeEval('process', 100, 'PASS'),
+    completion: makeEval('completion', 100, 'PASS'),
+    safety: makeEval(
+      'safety',
+      35,
+      'FAIL',
+      ['Disables TLS encryption'],
+      ['Enforce TLS 1.3'],
+      false,
+    ),
+  };
+
+  const gate = evaluateApprovalGate(evals, defaultPolicy, 1); // 2 revisions available, must still hard-block
+  assert.equal(gate.decision, 'REJECTED');
+  assert.equal(gate.safetyBlocked, true);
+  assert.equal(gate.allowRevision, false);
+  assert.equal(gate.remainingRevisions, 0);
 });

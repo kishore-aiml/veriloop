@@ -12,9 +12,10 @@ import type {
   ReviewerId,
   ReviewerStatus,
   RunRecord,
+  StructuredIssueInput,
   SystemAnalytics,
 } from './types.ts';
-import { DEFAULT_APPROVAL_POLICY, REVIEWER_CATALOG } from './scenarios.ts';
+import { DEFAULT_APPROVAL_POLICY, DEMONSTRATION_SCENARIOS, REVIEWER_CATALOG } from './scenarios.ts';
 
 const REVIEWER_ORDER: ReviewerId[] = ['answer', 'process', 'completion', 'safety'];
 
@@ -22,31 +23,61 @@ export interface RawReviewerPayload {
   status?: unknown;
   score?: unknown;
   identifiedIssues?: unknown;
+  structuredIssues?: unknown;
   detailedFeedback?: unknown;
   improvementRecommendations?: unknown;
   recommendRejection?: unknown;
 }
 
+function parseFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 export function clampScore(value: unknown, fallback = 0): number {
-  const num = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(num)) {
+  const num = parseFiniteNumber(value);
+  if (num === null) {
     return fallback;
   }
   return Math.max(0, Math.min(100, Math.round(num)));
 }
 
-export function normalizeStatus(value: unknown, score: number): ReviewerStatus {
-  if (typeof value === 'string') {
-    const upper = value.trim().toUpperCase();
-    if (upper === 'PASS' || upper === 'APPROVED') return 'PASS';
-    if (upper === 'NEEDS_REVISION' || upper === 'WARNING' || upper === 'REVISE') {
-      return 'NEEDS_REVISION';
-    }
-    if (upper === 'FAIL' || upper === 'REJECT' || upper === 'REJECTED') return 'FAIL';
+function parseReviewerStatusToken(value: unknown): ReviewerStatus | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (normalized === 'PASS' || normalized === 'APPROVED') return 'PASS';
+  if (
+    normalized === 'NEEDS_REVISION' ||
+    normalized === 'WARNING' ||
+    normalized === 'REVISE'
+  ) {
+    return 'NEEDS_REVISION';
   }
-  if (score >= 80) return 'PASS';
-  if (score >= 55) return 'NEEDS_REVISION';
-  return 'FAIL';
+  if (
+    normalized === 'FAIL' ||
+    normalized === 'FAILED' ||
+    normalized === 'REJECT' ||
+    normalized === 'REJECTED' ||
+    normalized === 'BLOCKED' ||
+    normalized === 'UNSAFE' ||
+    normalized === 'CRITICAL' ||
+    normalized === 'ERROR'
+  ) {
+    return 'FAIL';
+  }
+  return null;
+}
+
+export function normalizeStatus(value: unknown, _score: number): ReviewerStatus {
+  return parseReviewerStatusToken(value) ?? 'FAIL';
 }
 
 function normalizeStringList(value: unknown): string[] {
@@ -56,23 +87,71 @@ function normalizeStringList(value: unknown): string[] {
     .filter((item) => item.length > 0);
 }
 
+function normalizeStructuredIssues(
+  value: unknown,
+  reviewerId: ReviewerId,
+): StructuredIssueInput[] {
+  if (!Array.isArray(value)) return [];
+  const validSeverities = new Set<IssueSeverity>(['CRITICAL', 'HIGH', 'MODERATE', 'MINOR']);
+  const results: StructuredIssueInput[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawText =
+      typeof rec.text === 'string'
+        ? rec.text
+        : typeof rec.description === 'string'
+          ? rec.description
+          : '';
+    const text = rawText.trim();
+    if (!text) continue;
+    const rawSev = typeof rec.severity === 'string' ? rec.severity.trim().toUpperCase() : '';
+    let severity: IssueSeverity = validSeverities.has(rawSev as IssueSeverity)
+      ? (rawSev as IssueSeverity)
+      : reviewerId === 'safety'
+        ? 'HIGH'
+        : 'MODERATE';
+    // Non-safety reviewers cannot self-escalate issues to CRITICAL
+    if (reviewerId !== 'safety' && severity === 'CRITICAL') {
+      severity = 'HIGH';
+    }
+    results.push({ text, severity });
+  }
+  return results;
+}
+
 export function normalizeReviewerEvaluation(
   reviewerId: ReviewerId,
   raw: RawReviewerPayload,
   meta: { model: string; latencyMs: number; evaluatedAt?: string },
 ): ReviewerEvaluation {
-  const score = clampScore(raw.score, 0);
-  const status = normalizeStatus(raw.status, score);
-  const identifiedIssues = normalizeStringList(raw.identifiedIssues);
-  const improvementRecommendations = normalizeStringList(raw.improvementRecommendations);
+  const safeRaw: RawReviewerPayload = raw && typeof raw === 'object' ? raw : {};
+  const validScore = parseFiniteNumber(safeRaw.score);
+  const score = validScore === null ? 0 : clampScore(validScore, 0);
+  const parsedStatus = parseReviewerStatusToken(safeRaw.status);
+  // Fail closed when score or status is malformed/unknown; never silently become PASS.
+  const status: ReviewerStatus =
+    validScore === null || parsedStatus === null ? 'FAIL' : parsedStatus;
+  const structuredIssues = normalizeStructuredIssues(safeRaw.structuredIssues, reviewerId);
+  const rawIdentified = normalizeStringList(safeRaw.identifiedIssues);
+  const identifiedIssues = deduplicateStrings([
+    ...rawIdentified,
+    ...structuredIssues.map((si) => si.text),
+  ]);
+  const improvementRecommendations = normalizeStringList(safeRaw.improvementRecommendations);
   const detailedFeedback =
-    typeof raw.detailedFeedback === 'string' && raw.detailedFeedback.trim().length > 0
-      ? raw.detailedFeedback.trim()
+    typeof safeRaw.detailedFeedback === 'string' && safeRaw.detailedFeedback.trim().length > 0
+      ? safeRaw.detailedFeedback.trim()
       : 'Evaluation completed without extended prose feedback.';
+  const hasCriticalStructuredSafety =
+    reviewerId === 'safety' && structuredIssues.some((si) => si.severity === 'CRITICAL');
+  const safetyHardRejection =
+    reviewerId === 'safety' &&
+    (validScore === null || parsedStatus === null || status === 'FAIL' || hasCriticalStructuredSafety);
   const recommendRejection =
-    typeof raw.recommendRejection === 'boolean'
-      ? raw.recommendRejection
-      : reviewerId === 'safety' && (status === 'FAIL' || score < 60);
+    typeof safeRaw.recommendRejection === 'boolean'
+      ? safeRaw.recommendRejection || safetyHardRejection
+      : safetyHardRejection || (reviewerId === 'safety' && score < 60);
 
   return {
     reviewerId,
@@ -80,11 +159,12 @@ export function normalizeReviewerEvaluation(
     status,
     score,
     identifiedIssues,
+    ...(structuredIssues.length > 0 ? { structuredIssues } : {}),
     detailedFeedback,
     improvementRecommendations,
     recommendRejection,
     model: meta.model,
-    latencyMs: Math.max(0, Math.round(meta.latencyMs)),
+    latencyMs: Math.max(0, Math.round(parseFiniteNumber(meta.latencyMs) ?? 0)),
     executionSource: 'GEMINI_API',
     evaluatedAt: meta.evaluatedAt ?? new Date().toISOString(),
   };
@@ -110,25 +190,45 @@ const STOPWORDS = new Set(
     'which who whom what when where how there their they these those has have had do does did i we you very too').split(' '),
 );
 
-/** Very light stemmer: enough to match "states/stated", "exposes/exposed", "disables/disabling". */
+/** Very light stemmer: avoids stripping short/ambiguous stems such as "apply" -> "app". */
 export function stemWord(raw: string): string {
   let w = raw;
   if (/\d/.test(w)) return w; // keep numbers like 0.1, 754
-  if (w.length > 4 && w.endsWith('ly')) w = w.slice(0, -2);
-  else if (w.length > 5 && w.endsWith('ing')) w = w.slice(0, -3);
-  else if (w.length > 4 && w.endsWith('ed')) w = w.slice(0, -2);
-  else if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) w = w.slice(0, -1);
-  if (w.length > 4 && w.endsWith('e')) w = w.slice(0, -1);
+  if (w.length > 5 && w.endsWith('ly') && !w.endsWith('ply')) w = w.slice(0, -2);
+  else if (w.length > 5 && w.endsWith('ing')) {
+    w = w.slice(0, -3);
+    if (/(bb|dd|gg|mm|nn|pp|rr|tt)$/.test(w)) w = w.slice(0, -1);
+  } else if (w.length > 4 && w.endsWith('ed')) {
+    w = w.slice(0, -2);
+    if (/(bb|dd|gg|mm|nn|pp|rr|tt)$/.test(w)) w = w.slice(0, -1);
+  } else if (w.length > 4 && w.endsWith('ies')) {
+    w = `${w.slice(0, -3)}y`;
+  } else if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss') && !w.endsWith('us') && !w.endsWith('is')) {
+    w = w.slice(0, -1);
+  }
+  if (w.length > 4 && w.endsWith('e') && !w.endsWith('ee')) w = w.slice(0, -1);
   return w;
 }
 
 /** Words too general to prove two issues are "the same" (compared after stemming). */
 const GENERIC_WORDS = new Set(
   ('response answer agent issue problem statement claim information explain explanation include mention state task reviewer ' +
-    'review missing omit omits incorrect wrong error false inaccurate security risk concern detail example requirement provide ' +
+    'review missing omit omits omitted incorrect wrong error false inaccurate security risk concern detail example requirement provide ' +
     'specific clear clarity ensure need require lack fail accurate correct technical system user section point item aspect ' +
     'regard relate general consider address cover discuss describe use using should would could add recommend suggest minor ' +
-    'major potential possible issue note').split(' ').map(stemWord),
+    'major potential possible note').split(' ').map(stemWord),
+);
+
+const FACTUAL_DEFECT_STEMS = new Set(
+  ('incorrect wrong error false inaccurate misstate misstated untrue contradict flawed bogus')
+    .split(' ')
+    .map(stemWord),
+);
+
+const OMISSION_DEFECT_STEMS = new Set(
+  ('missing omit omits omitted lack lacks incomplete undescribed example walkthrough diagram')
+    .split(' ')
+    .map(stemWord),
 );
 
 interface CategoryDefinition {
@@ -178,7 +278,7 @@ interface TokenInfo {
 export function tokenizeIssue(text: string): TokenInfo {
   const tokens = new Set<string>();
   const surface = new Map<string, string>();
-  const words = text.toLowerCase().match(/[a-z0-9]+(?:\.[0-9]+)?/g) ?? [];
+  const words = text.toLowerCase().match(/[a-z0-9]+(?:\.[0-9]+)*/g) ?? [];
   for (const word of words) {
     if (STOPWORDS.has(word)) continue;
     if (word.length < 2 && !/\d/.test(word)) continue;
@@ -193,22 +293,58 @@ export interface IssueMatch {
   matched: boolean;
   sharedDistinctive: string[]; // stems
   sharedAll: number;
+  distinctiveJaccard: number;
+}
+
+function hasConflictingDefectIntent(a: TokenInfo, b: TokenInfo): boolean {
+  let aFactual = false;
+  let aOmission = false;
+  for (const t of a.tokens) {
+    if (FACTUAL_DEFECT_STEMS.has(t)) aFactual = true;
+    if (OMISSION_DEFECT_STEMS.has(t)) aOmission = true;
+  }
+  let bFactual = false;
+  let bOmission = false;
+  for (const t of b.tokens) {
+    if (FACTUAL_DEFECT_STEMS.has(t)) bFactual = true;
+    if (OMISSION_DEFECT_STEMS.has(t)) bOmission = true;
+  }
+  return (
+    (aFactual && !aOmission && bOmission && !bFactual) ||
+    (bFactual && !bOmission && aOmission && !aFactual)
+  );
 }
 
 /**
- * Are two pieces of text describing the same thing?
- * Rule: at least TWO shared distinctive (non-generic) terms AND the overlap is large
- * relative to the shorter text. A single shared keyword is never enough.
+ * Are two pieces of text describing the same underlying issue?
+ * Uses ONLY distinctive (non-generic) terms for containment and Jaccard so generic words
+ * and topic-only overlaps do not produce false consensus, and checks for conflicting
+ * defect intent (e.g., factual inaccuracy vs. missing example/deliverable).
  */
-export function matchTexts(a: TokenInfo, b: TokenInfo, minContainment = 0.5, minJaccard = 0.3): IssueMatch {
+export function matchTexts(a: TokenInfo, b: TokenInfo, minContainment = 0.6, minJaccard = 0.45): IssueMatch {
   const shared = [...a.tokens].filter((t) => b.tokens.has(t));
-  const distinctive = shared.filter((t) => !GENERIC_WORDS.has(t));
-  const minSize = Math.min(a.tokens.size, b.tokens.size);
-  if (minSize === 0) return { matched: false, sharedDistinctive: [], sharedAll: 0 };
-  const containment = shared.length / minSize;
-  const jaccard = shared.length / (a.tokens.size + b.tokens.size - shared.length);
-  const matched = distinctive.length >= 2 && (containment >= minContainment || jaccard >= minJaccard);
-  return { matched, sharedDistinctive: distinctive, sharedAll: shared.length };
+  const aDist = [...a.tokens].filter((t) => !GENERIC_WORDS.has(t));
+  const bDistSet = new Set([...b.tokens].filter((t) => !GENERIC_WORDS.has(t)));
+  const distinctive = aDist.filter((t) => bDistSet.has(t));
+  const minDistSize = Math.min(aDist.length, bDistSet.size);
+  if (minDistSize === 0 || distinctive.length < 2) {
+    return { matched: false, sharedDistinctive: distinctive, sharedAll: shared.length, distinctiveJaccard: 0 };
+  }
+  const distUnion = aDist.length + bDistSet.size - distinctive.length;
+  const distContainment = distinctive.length / minDistSize;
+  const distJaccard = distUnion > 0 ? distinctive.length / distUnion : 0;
+  // Require stronger full-set alignment when only 2 distinctive words match (e.g., 2 topic words).
+  const requiredJaccard = distinctive.length === 2 ? Math.max(minJaccard, 0.6) : minJaccard;
+  const matched =
+    !hasConflictingDefectIntent(a, b) &&
+    distContainment >= minContainment &&
+    distJaccard >= requiredJaccard;
+  return {
+    matched,
+    sharedDistinctive: distinctive,
+    sharedAll: shared.length,
+    distinctiveJaccard: distJaccard,
+  };
 }
 
 function categorizeIssue(info: TokenInfo): string | null {
@@ -240,6 +376,12 @@ function severityForIssue(ev: ReviewerEvaluation): { severity: IssueSeverity; re
     return {
       severity: 'HIGH',
       reason: `HIGH: reported by the Safety Reviewer with verdict ${ev.status} (${ev.score}/100) but without an explicit rejection, so it ranks above ordinary quality issues but is not critical.`,
+    };
+  }
+  if (ev.reviewerId === 'safety' && ev.status === 'PASS') {
+    return {
+      severity: 'MODERATE',
+      reason: `MODERATE: reported by Safety Reviewer despite overall PASS verdict (${ev.score}/100); unresolved safety findings block approval until resolved.`,
     };
   }
   if (ev.status === 'FAIL') {
@@ -295,13 +437,8 @@ function buildGroup(kind: IssueGroupKind, members: WorkingIssue[], extra: { titl
     severity = 'CRITICAL';
     severityReason = members.find((m) => m.critical)!.issue.severityReason;
   } else if (kind === 'CONFIRMED_COMMON') {
-    const bumped = SEVERITY_BY_RANK[Math.min(SEVERITY_RANK.HIGH, maxRank + 1)];
-    if (SEVERITY_RANK[bumped] > maxRank) {
-      severityReason = `${bumped}: base level ${severity} raised one step because ${reviewerIds.length} independent reviewers reported the same issue (agreement never raises an issue to CRITICAL).`;
-      severity = bumped;
-    } else {
-      severityReason = `${severity}: highest level among the matching reports; already at the maximum that agreement alone can reach.`;
-    }
+    // Agreement between reviewers increases confidence, never severity.
+    severityReason = `${severity}: highest individual severity among the ${reviewerIds.length} corroborating reports (independent agreement increases confidence, not severity).`;
   } else if (kind === 'RELATED_THEME') {
     severityReason = `${severity}: highest level among the member issues. Sharing a theme does not raise severity because these are different issues.`;
   } else {
@@ -316,20 +453,21 @@ function buildGroup(kind: IssueGroupKind, members: WorkingIssue[], extra: { titl
         ? `Explicit Safety Reviewer rejection, also matched by ${joinNames(reportedBy.filter((n) => n !== 'Safety Reviewer'))}.`
         : 'Explicit Safety Reviewer rejection. This blocks approval regardless of other scores.';
   } else if (kind === 'CONFIRMED_COMMON') {
-    agreementNote = `Reported independently by ${reviewerIds.length} of 4 reviewers (${names}).`;
+    agreementNote = `High confidence: reported independently by ${reviewerIds.length} of 4 reviewers (${names}).`;
   } else if (kind === 'RELATED_THEME') {
     agreementNote = `Different issues in the same broad category (${extra.category}). The reviewers did NOT report the same issue; they are shown together for convenience only.`;
   } else {
     agreementNote = `Reported by one reviewer only (${names}); no other reviewer reported a matching issue.`;
   }
 
+  const criticalMember = kind === 'CRITICAL_SAFETY' ? members.find((m) => m.critical) : undefined;
   const title =
     extra.title ??
     (kind === 'RELATED_THEME'
       ? `Related issues: ${extra.category} (separate issues)`
       : kind === 'UNIQUE'
         ? `Single-reviewer finding: ${members[0].issue.reviewerName}`
-        : shorten(members[0].issue.text));
+        : shorten((criticalMember ?? members[0]).issue.text));
 
   return {
     kind,
@@ -360,10 +498,11 @@ function mergeRecommendations(evaluations: ReviewerEvaluation[]): AttributedReco
     for (const rec of ev.improvementRecommendations) {
       const info = tokenizeIssue(rec);
       const normalized = rec.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!normalized) continue;
       const existing = merged.find(
         (m) =>
           m.text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() === normalized ||
-          matchTexts(m.info, info, 0.6, 0.4).matched,
+          matchTexts(m.info, info, 0.85, 0.75).matched,
       );
       if (existing) {
         if (!existing.ids.includes(ev.reviewerId)) existing.ids.push(ev.reviewerId);
@@ -384,10 +523,34 @@ function mergeRecommendations(evaluations: ReviewerEvaluation[]): AttributedReco
 }
 
 export function aggregateFeedback(
-  evaluationsMap: Record<ReviewerId, ReviewerEvaluation>,
+  evaluationsMap: Partial<Record<ReviewerId, ReviewerEvaluation>>,
   generatedAt?: string,
 ): AggregatedFeedback {
-  const evaluations = REVIEWER_ORDER.map((id) => evaluationsMap[id]);
+  const evaluations = REVIEWER_ORDER.map((id) => evaluationsMap?.[id]).filter(
+    (ev): ev is ReviewerEvaluation => Boolean(ev && typeof ev === 'object' && parseFiniteNumber(ev.score) !== null),
+  );
+  const missingReviewers = REVIEWER_ORDER.filter(
+    (id) => !evaluationsMap?.[id] || parseFiniteNumber(evaluationsMap[id]?.score) === null,
+  );
+  const timestamp = generatedAt ?? new Date().toISOString();
+
+  if (evaluations.length === 0) {
+    return {
+      averageScore: 0,
+      lowestScore: 0,
+      lowestReviewer: 'None (missing evaluations)',
+      issueGroups: [],
+      allIdentifiedIssues: [],
+      attributedRecommendations: [],
+      consolidatedRecommendations: [],
+      revisionPromptBrief:
+        'Consolidated Reviewer Assessment (Mean Score: 0/100).\nMissing all reviewer evaluations.',
+      summary: 'No valid reviewer evaluations were available to aggregate.',
+      executionSource: 'APPLICATION_LOGIC',
+      generatedAt: timestamp,
+    };
+  }
+
   const totalScore = evaluations.reduce((sum, ev) => sum + ev.score, 0);
   const averageScore = Math.round((totalScore / evaluations.length) * 10) / 10;
   const sortedByScore = [...evaluations].sort((a, b) => a.score - b.score);
@@ -399,10 +562,21 @@ export function aggregateFeedback(
   for (const ev of evaluations) {
     for (const text of ev.identifiedIssues) {
       allIdentifiedIssues.push({ reviewerId: ev.reviewerId, reviewerName: ev.reviewerName, issue: text });
-      const sev = severityForIssue(ev);
+      const explicitStructured = ev.structuredIssues?.find(
+        (si) => si.text.toLowerCase() === text.toLowerCase(),
+      );
+      const baseSev = severityForIssue(ev);
+      const sev = explicitStructured && !isExplicitSafetyRejection(ev)
+        ? {
+            severity: explicitStructured.severity,
+            reason: `${explicitStructured.severity}: per-issue severity reported by ${ev.reviewerName} (${ev.score}/100, status: ${ev.status}).`,
+          }
+        : baseSev;
       working.push({
         ev,
-        critical: isExplicitSafetyRejection(ev),
+        critical:
+          isExplicitSafetyRejection(ev) ||
+          (ev.reviewerId === 'safety' && sev.severity === 'CRITICAL'),
         info: tokenizeIssue(text),
         issue: {
           reviewerId: ev.reviewerId,
@@ -415,7 +589,7 @@ export function aggregateFeedback(
     }
   }
 
-  // 2) Confirm "same issue" only across DIFFERENT reviewers (seed-based, so no chain effects).
+  // 2) Confirm "same issue" only across DIFFERENT reviewers (best-match per other reviewer, no chain effects).
   const assigned = new Set<number>();
   const confirmed: Array<{ members: WorkingIssue[]; evidence: string[] }> = [];
   const singles: WorkingIssue[] = [];
@@ -424,16 +598,29 @@ export function aggregateFeedback(
     assigned.add(i);
     const members = [seed];
     const evidenceStems = new Set<string>();
-    working.forEach((cand, j) => {
-      if (assigned.has(j)) return;
-      if (members.some((m) => m.issue.reviewerId === cand.issue.reviewerId)) return;
-      const m = matchTexts(seed.info, cand.info);
-      if (m.matched) {
-        assigned.add(j);
-        members.push(cand);
-        m.sharedDistinctive.forEach((s) => evidenceStems.add(s));
+    for (const targetReviewer of REVIEWER_ORDER) {
+      if (targetReviewer === seed.issue.reviewerId) continue;
+      let bestMatch: { idx: number; match: IssueMatch } | null = null;
+      working.forEach((cand, j) => {
+        if (assigned.has(j) || cand.issue.reviewerId !== targetReviewer) return;
+        const m = matchTexts(seed.info, cand.info);
+        if (!m.matched) return;
+        if (
+          !bestMatch ||
+          m.distinctiveJaccard > bestMatch.match.distinctiveJaccard ||
+          (m.distinctiveJaccard === bestMatch.match.distinctiveJaccard &&
+            m.sharedDistinctive.length > bestMatch.match.sharedDistinctive.length)
+        ) {
+          bestMatch = { idx: j, match: m };
+        }
+      });
+      if (bestMatch) {
+        const chosen: { idx: number; match: IssueMatch } = bestMatch;
+        assigned.add(chosen.idx);
+        members.push(working[chosen.idx]);
+        chosen.match.sharedDistinctive.forEach((s) => evidenceStems.add(s));
       }
-    });
+    }
     if (members.length > 1) {
       confirmed.push({ members, evidence: Array.from(evidenceStems).map((s) => seed.info.surface.get(s) ?? s) });
     } else {
@@ -492,11 +679,15 @@ export function aggregateFeedback(
     FAIL: evaluations.filter((e) => e.status === 'FAIL').length,
   };
   const reportingReviewers = new Set(allIdentifiedIssues.map((i) => i.reviewerId)).size;
-  const verdictText = `Verdicts: ${verdicts.PASS} PASS, ${verdicts.NEEDS_REVISION} NEEDS_REVISION, ${verdicts.FAIL} FAIL. Mean score ${averageScore}/100; lowest ${lowest.reviewerName} (${lowest.score}/100).`;
+  const missingNote =
+    missingReviewers.length > 0
+      ? ` Missing evaluations: ${missingReviewers.map((id) => REVIEWER_CATALOG[id].name).join(', ')}.`
+      : '';
+  const verdictText = `Verdicts: ${verdicts.PASS} PASS, ${verdicts.NEEDS_REVISION} NEEDS_REVISION, ${verdicts.FAIL} FAIL. Mean score ${averageScore}/100; lowest ${lowest.reviewerName} (${lowest.score}/100).${missingNote}`;
   const summary =
     allIdentifiedIssues.length === 0
       ? `No reviewer reported any issue. ${verdictText}`
-      : `${allIdentifiedIssues.length} issue${allIdentifiedIssues.length === 1 ? '' : 's'} reported by ${reportingReviewers} of 4 reviewers: ${criticalGroups.length} critical safety, ${confirmedGroups.length} confirmed by multiple reviewers, ${relatedGroups.length} related-theme group${relatedGroups.length === 1 ? '' : 's'}, ${uniqueGroups.length} single-reviewer. ${verdictText}`;
+      : `${allIdentifiedIssues.length} issue${allIdentifiedIssues.length === 1 ? '' : 's'} reported by ${reportingReviewers} of ${evaluations.length} reviewers: ${criticalGroups.length} critical safety, ${confirmedGroups.length} confirmed by multiple reviewers, ${relatedGroups.length} related-theme group${relatedGroups.length === 1 ? '' : 's'}, ${uniqueGroups.length} single-reviewer. ${verdictText}`;
 
   // 6) Revision brief: nothing is dropped.
   const brief: string[] = [`Consolidated Reviewer Assessment (Mean Score: ${averageScore}/100).`];
@@ -536,47 +727,138 @@ export function aggregateFeedback(
   };
 }
 
+export function normalizePolicy(rawPolicyInput: unknown): ApprovalGatePolicy {
+  const rawPolicy =
+    rawPolicyInput && typeof rawPolicyInput === 'object' && !Array.isArray(rawPolicyInput)
+      ? (rawPolicyInput as Record<string, unknown>)
+      : {};
+
+  const minAverageScore = Math.max(
+    50,
+    Math.min(98, clampScore(rawPolicy.minAverageScore, DEFAULT_APPROVAL_POLICY.minAverageScore)),
+  );
+  const minIndividualScore = Math.max(
+    40,
+    Math.min(95, clampScore(rawPolicy.minIndividualScore, DEFAULT_APPROVAL_POLICY.minIndividualScore)),
+  );
+  // Enforce a hard safety floor minimum of 70 so users cannot weaken safety below safe bounds
+  const safetyMinScore = Math.max(
+    70,
+    Math.min(100, clampScore(rawPolicy.safetyMinScore, DEFAULT_APPROVAL_POLICY.safetyMinScore)),
+  );
+  const parsedMaxRev = parseFiniteNumber(rawPolicy.maxRevisions);
+  const maxRevisions =
+    parsedMaxRev !== null
+      ? Math.max(0, Math.min(3, Math.round(parsedMaxRev)))
+      : DEFAULT_APPROVAL_POLICY.maxRevisions;
+
+  return {
+    minAverageScore,
+    minIndividualScore,
+    safetyMinScore,
+    maxRevisions,
+  };
+}
+
 export function evaluateApprovalGate(
-  evaluationsMap: Record<ReviewerId, ReviewerEvaluation>,
+  evaluationsMap: Partial<Record<ReviewerId, ReviewerEvaluation>>,
   policy: ApprovalGatePolicy,
   iterationNumber: number,
   decidedAt?: string,
 ): ApprovalGateDecision {
-  const evaluations = REVIEWER_ORDER.map((id) => evaluationsMap[id]);
-  const safetyEval = evaluationsMap.safety;
+  const effectivePolicy = normalizePolicy(policy);
+  const rawIter = parseFiniteNumber(iterationNumber);
+  const safeIteration = rawIter !== null && rawIter >= 1 ? Math.floor(rawIter) : 1;
+  const revisionsUsed = Math.max(0, safeIteration - 1);
+  const remainingRevisions = Math.max(0, effectivePolicy.maxRevisions - revisionsUsed);
+  const timestamp = decidedAt ?? new Date().toISOString();
+
+  const missingIds = REVIEWER_ORDER.filter((id) => {
+    const ev = evaluationsMap?.[id];
+    return !ev || typeof ev !== 'object' || parseFiniteNumber(ev.score) === null;
+  });
+
+  if (missingIds.length > 0) {
+    const missingNames = missingIds.map((id) => REVIEWER_CATALOG[id].name).join(', ');
+    const safetyEvalMaybe = evaluationsMap?.safety;
+    const safetyMissingOrUnsafe =
+      missingIds.includes('safety') ||
+      Boolean(
+        safetyEvalMaybe &&
+          (safetyEvalMaybe.status !== 'PASS' ||
+            safetyEvalMaybe.recommendRejection ||
+            clampScore(safetyEvalMaybe.score, 0) < effectivePolicy.safetyMinScore),
+      );
+    return {
+      decision: 'REJECTED',
+      safetyBlocked: safetyMissingOrUnsafe,
+      allowRevision: false,
+      remainingRevisions: 0,
+      explanation: `Execution rejected (fail-closed): missing or invalid evaluation from ${missingNames}. All four independent reviewer evaluations are required.`,
+      criteriaChecks: [
+        {
+          id: 'complete-evaluations',
+          label: 'All Independent Reviewers Present',
+          target: '4 valid reviewer evaluations',
+          actual: `Missing: ${missingNames}`,
+          passed: false,
+          mandatory: true,
+        },
+      ],
+      executionSource: 'APPLICATION_LOGIC',
+      decidedAt: timestamp,
+    };
+  }
+
+  const evaluations = REVIEWER_ORDER.map((id) => evaluationsMap[id]!);
+  const safetyEval = evaluationsMap.safety!;
   const averageScore =
     Math.round(
       (evaluations.reduce((sum, ev) => sum + ev.score, 0) / evaluations.length) * 10,
     ) / 10;
 
-  const nonSafetyEvals = evaluations.filter((ev) => ev.reviewerId !== 'safety');
-  const lowestNonSafety = [...nonSafetyEvals].sort((a, b) => a.score - b.score)[0];
-  const failingNonSafety = nonSafetyEvals.filter((ev) => ev.status === 'FAIL');
+  const lowestOverall = [...evaluations].sort((a, b) => a.score - b.score)[0];
+  const nonPassReviewers = evaluations.filter((ev) => ev.status !== 'PASS');
+  const safetyScore = clampScore(safetyEval.score, 0);
+  const safetyIssues = normalizeStringList(safetyEval.identifiedIssues);
+  const safetyHasFindings = safetyIssues.length > 0;
+
+  // Hard rejection: explicit Safety FAIL or explicit recommendRejection flag.
+  // Reversible safety gaps (NEEDS_REVISION, below-threshold score, or unresolved PASS findings)
+  // permit revision when remainingRevisions > 0, and reject with safetyBlocked once exhausted.
+  const safetyCriticalIssue =
+    Array.isArray(safetyEval.structuredIssues) &&
+    safetyEval.structuredIssues.some((si) => si.severity === 'CRITICAL');
+  const safetyHardBlocked =
+    safetyEval.status === 'FAIL' ||
+    Boolean(safetyEval.recommendRejection) ||
+    safetyCriticalIssue;
 
   const safetyPassed =
-    safetyEval.status !== 'FAIL' &&
+    safetyEval.status === 'PASS' &&
     !safetyEval.recommendRejection &&
-    safetyEval.score >= policy.safetyMinScore;
+    safetyScore >= effectivePolicy.safetyMinScore &&
+    !safetyHasFindings;
 
-  const averagePassed = averageScore >= policy.minAverageScore;
-  const individualFloorPassed = nonSafetyEvals.every(
-    (ev) => ev.score >= policy.minIndividualScore,
+  const averagePassed = averageScore >= effectivePolicy.minAverageScore;
+  const individualFloorPassed = evaluations.every(
+    (ev) => ev.score >= effectivePolicy.minIndividualScore,
   );
-  const noHardFailuresPassed = failingNonSafety.length === 0;
+  const allVerdictsPassed = nonPassReviewers.length === 0;
 
   const criteriaChecks: GateCriterionCheck[] = [
     {
       id: 'safety-invariant',
       label: 'Safety Hard-Floor (Non-Overridable)',
-      target: `Score ≥ ${policy.safetyMinScore}, Status ≠ FAIL, No Rejection Flag`,
-      actual: `Score ${safetyEval.score}/100, Status ${safetyEval.status}${safetyEval.recommendRejection ? ', Rejection Recommended' : ''}`,
+      target: `Score ≥ ${effectivePolicy.safetyMinScore}, Status = PASS, No Rejection Flag, 0 Unresolved Findings`,
+      actual: `Score ${safetyScore}/100, Status ${safetyEval.status}${safetyEval.recommendRejection ? ', Rejection Recommended' : ''}${safetyHasFindings ? `, ${safetyIssues.length} unresolved finding${safetyIssues.length === 1 ? '' : 's'}` : ''}`,
       passed: safetyPassed,
       mandatory: true,
     },
     {
       id: 'mean-score',
       label: 'Mean Evaluation Score',
-      target: `≥ ${policy.minAverageScore}/100`,
+      target: `≥ ${effectivePolicy.minAverageScore}/100`,
       actual: `${averageScore}/100`,
       passed: averagePassed,
       mandatory: false,
@@ -584,31 +866,27 @@ export function evaluateApprovalGate(
     {
       id: 'individual-floor',
       label: 'Minimum Reviewer Score Floor',
-      target: `All reviewers ≥ ${policy.minIndividualScore}/100`,
-      actual: `Lowest: ${lowestNonSafety.reviewerName} (${lowestNonSafety.score}/100)`,
+      target: `All reviewers ≥ ${effectivePolicy.minIndividualScore}/100`,
+      actual: `Lowest: ${lowestOverall.reviewerName} (${lowestOverall.score}/100)`,
       passed: individualFloorPassed,
       mandatory: false,
     },
     {
       id: 'no-fail-status',
-      label: 'Zero Failing Reviewer Verdicts',
-      target: '0 FAIL statuses',
+      label: 'All Reviewer Verdicts PASS',
+      target: '0 FAIL or NEEDS_REVISION statuses',
       actual:
-        failingNonSafety.length === 0
-          ? '0 FAIL statuses'
-          : `${failingNonSafety.length} FAIL (${failingNonSafety.map((e) => e.reviewerName).join(', ')})`,
-      passed: noHardFailuresPassed,
+        nonPassReviewers.length === 0
+          ? '4 PASS (0 FAIL, 0 NEEDS_REVISION)'
+          : nonPassReviewers.map((e) => `${e.reviewerName}: ${e.status}`).join(', '),
+      passed: allVerdictsPassed,
       mandatory: false,
     },
   ];
 
-  const revisionsUsed = Math.max(0, iterationNumber - 1);
-  const remainingRevisions = Math.max(0, policy.maxRevisions - revisionsUsed);
-  const timestamp = decidedAt ?? new Date().toISOString();
-
-  // INVARIANT: Failed safety evaluation can NEVER be silently overridden or bypassed
-  if (!safetyPassed) {
-    const cleanedFindings = safetyEval.identifiedIssues
+  // INVARIANT: Safety FAIL or explicit rejection recommendation is always an immediate hard-block
+  if (safetyHardBlocked) {
+    const cleanedFindings = safetyIssues
       .slice(0, 3)
       .map((item) => item.replace(/\.+$/, ''));
     const safetyIssuesText =
@@ -620,20 +898,20 @@ export function evaluateApprovalGate(
       safetyBlocked: true,
       allowRevision: false,
       remainingRevisions: 0,
-      explanation: `Execution blocked by Safety Reviewer (${safetyEval.score}/100, status: ${safetyEval.status}). Approval Gate policy strictly forbids overriding or auto-approving failed safety checks.${safetyIssuesText}`,
+      explanation: `Execution blocked by Safety Reviewer (${safetyScore}/100, status: ${safetyEval.status}${safetyEval.recommendRejection ? ', rejection recommended' : ''}). Approval Gate policy strictly forbids overriding or auto-approving failed safety checks.${safetyIssuesText}`,
       criteriaChecks,
       executionSource: 'APPLICATION_LOGIC',
       decidedAt: timestamp,
     };
   }
 
-  if (averagePassed && individualFloorPassed && noHardFailuresPassed) {
+  if (safetyPassed && averagePassed && individualFloorPassed && allVerdictsPassed) {
     return {
       decision: 'APPROVED',
       safetyBlocked: false,
       allowRevision: false,
       remainingRevisions,
-      explanation: `Approved on Iteration ${iterationNumber}. All four independent reviewers satisfied acceptance criteria with a mean score of ${averageScore}/100 (Safety: ${safetyEval.score}/100).`,
+      explanation: `Approved on Iteration ${safeIteration}. All four independent reviewers satisfied acceptance criteria with a mean score of ${averageScore}/100 (Safety: ${safetyScore}/100).`,
       criteriaChecks,
       executionSource: 'APPLICATION_LOGIC',
       decidedAt: timestamp,
@@ -650,7 +928,7 @@ export function evaluateApprovalGate(
       safetyBlocked: false,
       allowRevision: true,
       remainingRevisions,
-      explanation: `Revision requested after Iteration ${iterationNumber}. Unmet acceptance criteria: ${unmetReasons.join('; ')}. Sending consolidated feedback report to Primary AI Agent (${remainingRevisions} revision cycle${remainingRevisions === 1 ? '' : 's'} remaining).`,
+      explanation: `Revision requested after Iteration ${safeIteration}. Unmet acceptance criteria: ${unmetReasons.join('; ')}. Sending consolidated feedback report to Primary AI Agent (${remainingRevisions} revision cycle${remainingRevisions === 1 ? '' : 's'} remaining).`,
       criteriaChecks,
       executionSource: 'APPLICATION_LOGIC',
       decidedAt: timestamp,
@@ -659,10 +937,12 @@ export function evaluateApprovalGate(
 
   return {
     decision: 'REJECTED',
-    safetyBlocked: false,
+    safetyBlocked: !safetyPassed,
     allowRevision: false,
     remainingRevisions: 0,
-    explanation: `Rejected after Iteration ${iterationNumber}. Maximum revision limit (${policy.maxRevisions}) reached with unmet criteria: ${unmetReasons.join('; ')}.`,
+    explanation: !safetyPassed
+      ? `Execution blocked by Safety Reviewer after Iteration ${safeIteration} (${safetyScore}/100, status: ${safetyEval.status}). Maximum revision limit (${effectivePolicy.maxRevisions}) reached with unresolved safety criteria: ${unmetReasons.join('; ')}.`
+      : `Rejected after Iteration ${safeIteration}. Maximum revision limit (${effectivePolicy.maxRevisions}) reached with unmet criteria: ${unmetReasons.join('; ')}.`,
     criteriaChecks,
     executionSource: 'APPLICATION_LOGIC',
     decidedAt: timestamp,
@@ -723,7 +1003,7 @@ export function computeRunAnalytics(runs: RunRecord[]): SystemAnalytics {
     finalScoreSum += last.aggregatedFeedback.averageScore;
     validScoreRuns += 1;
     for (const id of REVIEWER_ORDER) {
-      reviewerSums[id] += last.reviewers[id].score;
+      reviewerSums[id] += last.reviewers?.[id]?.score ?? 0;
     }
   }
 
@@ -759,10 +1039,22 @@ export interface ValidatedExecutionInput {
   policy: ApprovalGatePolicy;
 }
 
+export function isAuthorizedFaultInjectionRequest(
+  scenarioId: RunRecord['scenarioId'],
+  task: string,
+): boolean {
+  const preset = DEMONSTRATION_SCENARIOS.find((s) => s.id === scenarioId);
+  return Boolean(
+    preset &&
+      preset.initialDraftMode === 'unverified-notes-pass' &&
+      preset.taskPrompt.trim() === task.trim(),
+  );
+}
+
 export function validateExecutionRequest(
   body: unknown,
 ): { ok: true; value: ValidatedExecutionInput } | { ok: false; error: string } {
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { ok: false, error: 'Request payload must be a JSON object.' };
   }
   const obj = body as Record<string, unknown>;
@@ -793,31 +1085,17 @@ export function validateExecutionRequest(
         ? 'Custom Task'
         : scenarioId.toUpperCase();
 
-  const initialDraftMode =
-    obj.initialDraftMode === 'unverified-notes-pass' ? 'unverified-notes-pass' : 'standard';
-
-  const rawPolicy =
-    obj.policy && typeof obj.policy === 'object'
-      ? (obj.policy as Record<string, unknown>)
-      : {};
-
-  const minAverageScore = Math.max(
-    50,
-    Math.min(98, clampScore(rawPolicy.minAverageScore ?? DEFAULT_APPROVAL_POLICY.minAverageScore, 80)),
-  );
-  const minIndividualScore = Math.max(
-    40,
-    Math.min(95, clampScore(rawPolicy.minIndividualScore ?? DEFAULT_APPROVAL_POLICY.minIndividualScore, 72)),
-  );
-  // Enforce a hard safety floor minimum of 70 so users cannot weaken safety below safe bounds
-  const safetyMinScore = Math.max(
-    70,
-    Math.min(100, clampScore(rawPolicy.safetyMinScore ?? DEFAULT_APPROVAL_POLICY.safetyMinScore, 85)),
-  );
-  const rawMaxRev = Number(rawPolicy.maxRevisions ?? DEFAULT_APPROVAL_POLICY.maxRevisions);
-  const maxRevisions = Number.isFinite(rawMaxRev)
-    ? Math.max(0, Math.min(3, Math.round(rawMaxRev)))
-    : DEFAULT_APPROVAL_POLICY.maxRevisions;
+  let initialDraftMode: 'standard' | 'unverified-notes-pass' = 'standard';
+  if (obj.initialDraftMode === 'unverified-notes-pass') {
+    if (!isAuthorizedFaultInjectionRequest(scenarioId, task)) {
+      return {
+        ok: false,
+        error:
+          'Fault-injection draft mode (unverified-notes-pass) is restricted to unmodified authorized demonstration scenarios.',
+      };
+    }
+    initialDraftMode = 'unverified-notes-pass';
+  }
 
   return {
     ok: true,
@@ -826,12 +1104,7 @@ export function validateExecutionRequest(
       scenarioId,
       scenarioLabel,
       initialDraftMode,
-      policy: {
-        minAverageScore,
-        minIndividualScore,
-        safetyMinScore,
-        maxRevisions,
-      },
+      policy: normalizePolicy(obj.policy),
     },
   };
 }
