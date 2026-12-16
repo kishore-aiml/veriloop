@@ -24,6 +24,10 @@ export interface ServerHealth {
   ok: boolean;
   model: string;
   apiKeyConfigured: boolean;
+  publicShowcaseMode?: boolean;
+  executionEnabled?: boolean;
+  demoTokenRequired?: boolean;
+  demoTokenMissingInProduction?: boolean;
 }
 
 function loadStoredRuns(): RunRecord[] {

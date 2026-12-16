@@ -26,6 +26,7 @@ export interface ExecutionRequestParams {
   scenarioLabel: string;
   initialDraftMode: 'standard' | 'unverified-notes-pass';
   policy: ApprovalGatePolicy;
+  demoAccessToken?: string;
 }
 
 export interface LiveRunMeta {
@@ -339,10 +340,18 @@ export async function executeEvaluationRun(
   let malformedCount = 0;
 
   try {
+    const { demoAccessToken, ...requestBody } = params;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    const trimmedDemoToken = demoAccessToken?.trim();
+    if (trimmedDemoToken) {
+      headers['x-demo-token'] = trimmedDemoToken;
+    }
     const response = await ctx.fetchImpl('/api/execute/stream', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      headers,
+      body: JSON.stringify(requestBody),
       signal: controller.signal,
     });
 

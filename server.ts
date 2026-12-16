@@ -22,6 +22,11 @@ const DEFAULT_MAX_CONCURRENT_RUNS = 3;
 export interface CreateAppOptions {
   skipVite?: boolean;
   adminToken?: string;
+  demoAccessToken?: string;
+  publicShowcaseMode?: boolean;
+  allowPublicRunHistory?: boolean;
+  allowUnauthenticatedInProduction?: boolean;
+  trustProxy?: boolean | number | string | ((ip: string) => boolean);
   maxConcurrentRuns?: number;
   apiRateLimit?: { windowMs: number; maxRequests: number };
   executeRateLimit?: { windowMs: number; maxRequests: number };
@@ -31,6 +36,39 @@ export interface CreateAppOptions {
     signal?: AbortSignal,
     options?: PipelineExecutionOptions,
   ) => Promise<RunRecord>;
+}
+
+function parseBoolFlag(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
+export function resolveTrustProxySetting(
+  explicit: CreateAppOptions['trustProxy'],
+  env: NodeJS.ProcessEnv = process.env,
+): boolean | number | string | ((ip: string) => boolean) {
+  if (explicit !== undefined) return explicit;
+  const rawEnv = env.TRUST_PROXY?.trim();
+  if (rawEnv) {
+    const lower = rawEnv.toLowerCase();
+    if (lower === 'true') return 1;
+    if (lower === 'false') return false;
+    const asNumber = Number(rawEnv);
+    if (Number.isInteger(asNumber) && asNumber >= 0) return asNumber;
+    return rawEnv;
+  }
+  if (parseBoolFlag(env.RENDER)) {
+    return 1;
+  }
+  return false;
+}
+
+function extractBearerOrHeaderToken(req: Request, headerName: string): string {
+  const authHeader = req.get('authorization') ?? '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const directHeader = (req.get(headerName) ?? '').trim();
+  return bearer || directHeader;
 }
 
 function getClientIp(req: Request): string {
@@ -107,8 +145,20 @@ export async function createApp(options: CreateAppOptions = {}) {
 
   const maxConcurrentRuns = options.maxConcurrentRuns ?? DEFAULT_MAX_CONCURRENT_RUNS;
   const adminToken = (options.adminToken ?? process.env.VERILOOP_ADMIN_TOKEN ?? '').trim();
+  const demoAccessToken = (
+    options.demoAccessToken ??
+    process.env.VERILOOP_DEMO_ACCESS_TOKEN ??
+    ''
+  ).trim();
+  const publicShowcaseMode =
+    options.publicShowcaseMode ?? parseBoolFlag(process.env.VERILOOP_PUBLIC_SHOWCASE);
+  const allowPublicRunHistory =
+    options.allowPublicRunHistory ?? parseBoolFlag(process.env.VERILOOP_PUBLIC_HISTORY);
+  const isProduction = process.env.NODE_ENV === 'production';
+  const allowUnauthInProd = options.allowUnauthenticatedInProduction === true;
   const pipelineExecutor = options.pipelineExecutor ?? executeSelfImprovementPipeline;
 
+  app.set('trust proxy', resolveTrustProxySetting(options.trustProxy));
   app.disable('x-powered-by');
 
   app.use((_req, res, next) => {
@@ -138,16 +188,43 @@ export async function createApp(options: CreateAppOptions = {}) {
   app.use('/api', apiLimiter);
   app.use('/api', express.json({ limit: '64kb' }));
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', (req, res) => {
+    const apiKeyConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const prodDemoTokenMissing =
+      isProduction && !demoAccessToken && !allowUnauthInProd;
+    const canViewRuns =
+      !publicShowcaseMode && (allowPublicRunHistory || isLoopbackIp(getClientIp(req)));
     res.json({
       ok: true,
       model: GEMINI_MODEL,
-      apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-      storedRuns: runHistoryStore.length,
+      apiKeyConfigured,
+      publicShowcaseMode,
+      executionEnabled: !publicShowcaseMode && apiKeyConfigured && !prodDemoTokenMissing,
+      demoTokenRequired: Boolean(demoAccessToken),
+      demoTokenMissingInProduction: apiKeyConfigured && prodDemoTokenMissing,
+      storedRuns: canViewRuns ? runHistoryStore.length : 0,
     });
   });
 
-  app.get('/api/runs', (_req, res) => {
+  app.get('/api/runs', (req, res) => {
+    if (isCrossSiteRequest(req)) {
+      res.status(403).json({ error: 'Cross-origin history access is forbidden.' });
+      return;
+    }
+
+    const providedAdmin = extractBearerOrHeaderToken(req, 'x-admin-token');
+    const isAuthorizedAdmin = Boolean(
+      adminToken && providedAdmin && timingSafeMatches(providedAdmin, adminToken),
+    );
+    const canAccessHistory =
+      isAuthorizedAdmin ||
+      (!publicShowcaseMode && (allowPublicRunHistory || isLoopbackIp(getClientIp(req))));
+
+    if (!canAccessHistory) {
+      res.json({ runs: [] });
+      return;
+    }
+
     res.json({ runs: runHistoryStore });
   });
 
@@ -158,17 +235,14 @@ export async function createApp(options: CreateAppOptions = {}) {
     }
 
     if (adminToken) {
-      const authHeader = req.get('authorization') ?? '';
-      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const headerToken = (req.get('x-admin-token') ?? '').trim();
-      const provided = bearer || headerToken;
+      const provided = extractBearerOrHeaderToken(req, 'x-admin-token');
       if (!provided || !timingSafeMatches(provided, adminToken)) {
         res.status(401).json({ error: 'Unauthorized: valid admin token required to clear history.' });
         return;
       }
-    } else if (!isLoopbackIp(getClientIp(req))) {
+    } else if (publicShowcaseMode || !isLoopbackIp(getClientIp(req))) {
       res.status(403).json({
-        error: 'History deletion from non-local clients requires VERILOOP_ADMIN_TOKEN.',
+        error: 'History deletion from public or non-local clients requires VERILOOP_ADMIN_TOKEN.',
       });
       return;
     }
@@ -184,6 +258,32 @@ export async function createApp(options: CreateAppOptions = {}) {
     }
     next();
   }, executeLimiter, async (req, res) => {
+    if (publicShowcaseMode) {
+      res.status(403).json({
+        error:
+          'Live Gemini execution is disabled in public showcase mode. Use the Interactive Workflow Simulator and Historical Validations on Product Overview, or run VeriLoop locally with your own GEMINI_API_KEY.',
+      });
+      return;
+    }
+
+    const apiKeyConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+    if (isProduction && apiKeyConfigured && !demoAccessToken && !allowUnauthInProd) {
+      res.status(403).json({
+        error:
+          'Live Gemini execution in production requires VERILOOP_DEMO_ACCESS_TOKEN to be configured on the server.',
+      });
+      return;
+    }
+
+    if (demoAccessToken) {
+      const providedDemoToken = extractBearerOrHeaderToken(req, 'x-demo-token');
+      if (!providedDemoToken || !timingSafeMatches(providedDemoToken, demoAccessToken)) {
+        res.status(401).json({
+          error: 'Valid demo access token is required for live Gemini API execution.',
+        });
+        return;
+      }
+    }
 
     const validated = validateExecutionRequest(req.body);
     if (!validated.ok) {

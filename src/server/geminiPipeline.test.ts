@@ -13,7 +13,7 @@ import {
   withRetry,
   type GeminiClientLike,
 } from './geminiPipeline.ts';
-import { createApp, resolveServerConfig } from '../../server.ts';
+import { createApp, resolveServerConfig, resolveTrustProxySetting } from '../../server.ts';
 import { validateExecutionRequest, type ValidatedExecutionInput } from '../shared/engine.ts';
 import { DEFAULT_APPROVAL_POLICY, DEMONSTRATION_SCENARIOS } from '../shared/scenarios.ts';
 import type { StreamEvent } from '../shared/types.ts';
@@ -996,4 +996,510 @@ test('Phase 5A (Server Config): resolveServerConfig defaults HOST to 127.0.0.1 a
   assert.deepEqual(resolveServerConfig({ HOST: '   ', PORT: '' }), { host: '127.0.0.1', port: 3000 });
   assert.deepEqual(resolveServerConfig({ HOST: '0.0.0.0', PORT: '8080' }), { host: '0.0.0.0', port: 8080 });
   assert.deepEqual(resolveServerConfig({ HOST: 'localhost', PORT: 'invalid' }), { host: 'localhost', port: 3000 });
+});
+
+test('Phase 5A (Public Showcase Mode): serves health without API key, blocks execution with 403, and keeps history private', async () => {
+  const prevKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  const app = await createApp({
+    skipVite: true,
+    publicShowcaseMode: true,
+    adminToken: 'showcase-admin-secret',
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as Record<string, unknown>;
+    assert.equal(health.ok, true);
+    assert.equal(health.apiKeyConfigured, false);
+    assert.equal(health.publicShowcaseMode, true);
+    assert.equal(health.executionEnabled, false);
+    assert.equal(health.demoTokenRequired, false);
+    assert.equal(health.storedRuns, 0);
+
+    const execRes = await fetch(`${baseUrl}/api/execute/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task: 'Explain PostgreSQL MVCC' }),
+    });
+    assert.equal(execRes.status, 403);
+    const execBody = (await execRes.json()) as { error: string };
+    assert.match(execBody.error, /public showcase mode/i);
+
+    const runsRes = await fetch(`${baseUrl}/api/runs`);
+    assert.equal(runsRes.status, 200);
+    const runsBody = (await runsRes.json()) as { runs: unknown[] };
+    assert.deepEqual(runsBody.runs, []);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+  }
+});
+
+test('Phase 5A (Demo Token, Trust Proxy, History Privacy & SSE Disconnect): protects public live endpoints safely', async () => {
+  let abortedObserved = false;
+  const app = await createApp({
+    skipVite: true,
+    trustProxy: 1,
+    adminToken: 'admin-token-xyz',
+    demoAccessToken: 'demo-token-secret',
+    executeRateLimit: { windowMs: 60_000, maxRequests: 1 },
+    pipelineExecutor: async (input, emit, signal) => {
+      if (input.task.includes('WAIT_ABORT')) {
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener('abort', () => {
+            abortedObserved = true;
+            resolve();
+          });
+        });
+        throw new PipelineAbortedError();
+      }
+      const now = new Date().toISOString();
+      const run = {
+        id: 'run_demo_auth',
+        task: input.task,
+        scenarioId: input.scenarioId,
+        scenarioLabel: input.scenarioLabel,
+        policy: input.policy,
+        startedAt: now,
+        completedAt: now,
+        status: 'APPROVED' as const,
+        finalDecision: 'APPROVED' as const,
+        safetyBlocked: false,
+        totalRevisions: 0,
+        iterations: [],
+        timeline: [],
+      };
+      emit({ type: 'run_complete', run });
+      return run;
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Health hides actual secret tokens while indicating protection state
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    const healthText = await healthRes.text();
+    assert.equal(healthText.includes('demo-token-secret'), false);
+    assert.equal(healthText.includes('admin-token-xyz'), false);
+    const health = JSON.parse(healthText) as Record<string, unknown>;
+    assert.equal(health.demoTokenRequired, true);
+
+    // Unauthorized attempt blocked (401) without revealing token
+    const noTokenRes = await fetch(`${baseUrl}/api/execute/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.10',
+      },
+      body: JSON.stringify({ task: 'Private prompt A' }),
+    });
+    assert.equal(noTokenRes.status, 401);
+    const noTokenText = await noTokenRes.text();
+    assert.equal(noTokenText.includes('demo-token-secret'), false);
+
+    // Visitor A rate limit (max 1) exhausted on 203.0.113.10 -> 429 on second call
+    const rateRes = await fetch(`${baseUrl}/api/execute/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.10',
+        'x-demo-token': 'demo-token-secret',
+      },
+      body: JSON.stringify({ task: 'Private prompt A2' }),
+    });
+    assert.equal(rateRes.status, 429);
+
+    // Visitor B (203.0.113.11) behind proxy is NOT blocked by Visitor A and succeeds with valid demo token
+    const visitorBRes = await fetch(`${baseUrl}/api/execute/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.11',
+        'x-demo-token': 'demo-token-secret',
+      },
+      body: JSON.stringify({ task: 'Confidential Visitor B Task' }),
+    });
+    assert.equal(visitorBRes.status, 200);
+    const sseBody = await visitorBRes.text();
+    assert.match(sseBody, /"type":"run_complete"/);
+
+    // History privacy: external visitor IP cannot read Visitor B's prompt via GET /api/runs
+    const publicHistoryRes = await fetch(`${baseUrl}/api/runs`, {
+      headers: { 'X-Forwarded-For': '203.0.113.99' },
+    });
+    assert.equal(publicHistoryRes.status, 200);
+    const publicHistory = (await publicHistoryRes.json()) as { runs: unknown[] };
+    assert.deepEqual(publicHistory.runs, []);
+
+    // Authorized admin token CAN inspect stored history
+    const adminHistoryRes = await fetch(`${baseUrl}/api/runs`, {
+      headers: {
+        'X-Forwarded-For': '203.0.113.99',
+        Authorization: 'Bearer admin-token-xyz',
+      },
+    });
+    assert.equal(adminHistoryRes.status, 200);
+    const adminHistory = (await adminHistoryRes.json()) as { runs: Array<{ id: string }> };
+    assert.equal(adminHistory.runs.length, 1);
+    assert.equal(adminHistory.runs[0].id, 'run_demo_auth');
+
+    // SSE client disconnect triggers AbortSignal cleanly
+    const abortCtrl = new AbortController();
+    const abortTimer = setTimeout(() => abortCtrl.abort(), 30);
+    try {
+      const sseStreamRes = await fetch(`${baseUrl}/api/execute/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.12',
+          'x-demo-token': 'demo-token-secret',
+        },
+        body: JSON.stringify({ task: 'WAIT_ABORT client disconnect test' }),
+        signal: abortCtrl.signal,
+      });
+      await sseStreamRes.text();
+    } catch {
+      // Expected AbortError when reading aborted SSE body
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(abortedObserved, true);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+  }
+});
+
+test('Phase 5A.1 (Production Fail-Closed Matrix): enforces VERILOOP_DEMO_ACCESS_TOKEN and public showcase across all 5 NODE_ENV=production states', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.NODE_ENV = 'production';
+
+  const makeMockRunExecutor = () => async (input: ValidatedExecutionInput, emit: (e: StreamEvent) => void) => {
+    const now = new Date().toISOString();
+    const run = {
+      id: 'run_prod_ok',
+      task: input.task,
+      scenarioId: input.scenarioId,
+      scenarioLabel: input.scenarioLabel,
+      policy: input.policy,
+      startedAt: now,
+      completedAt: now,
+      status: 'APPROVED' as const,
+      finalDecision: 'APPROVED' as const,
+      safetyBlocked: false,
+      totalRevisions: 0,
+      iterations: [],
+      timeline: [],
+    };
+    emit({ type: 'run_complete', run });
+    return run;
+  };
+
+  try {
+    // Case 1: publicShowcase=true, Gemini Key missing, Demo Token missing -> disabled
+    delete process.env.GEMINI_API_KEY;
+    {
+      const app = await createApp({ skipVite: true, publicShowcaseMode: true, demoAccessToken: '' });
+      const srv = http.createServer(app);
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+      const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      try {
+        const h = (await (await fetch(`${url}/api/health`)).json()) as Record<string, unknown>;
+        assert.equal(h.executionEnabled, false);
+        assert.equal(h.publicShowcaseMode, true);
+        const exec = await fetch(`${url}/api/execute/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task: 'Explain MVCC' }),
+        });
+        assert.equal(exec.status, 403);
+      } finally {
+        await new Promise<void>((r) => { srv.close(() => r()); srv.closeAllConnections?.(); });
+      }
+    }
+
+    // Case 2: publicShowcase=true, Gemini Key present, Demo Token present -> showcase still blocks unconditionally
+    process.env.GEMINI_API_KEY = 'dummy-prod-key';
+    {
+      const app = await createApp({
+        skipVite: true,
+        publicShowcaseMode: true,
+        demoAccessToken: 'prod-demo-secret',
+        pipelineExecutor: makeMockRunExecutor(),
+      });
+      const srv = http.createServer(app);
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+      const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      try {
+        const h = (await (await fetch(`${url}/api/health`)).json()) as Record<string, unknown>;
+        assert.equal(h.executionEnabled, false);
+        const exec = await fetch(`${url}/api/execute/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-demo-token': 'prod-demo-secret' },
+          body: JSON.stringify({ task: 'Explain MVCC' }),
+        });
+        assert.equal(exec.status, 403);
+      } finally {
+        await new Promise<void>((r) => { srv.close(() => r()); srv.closeAllConnections?.(); });
+      }
+    }
+
+    // Case 3: publicShowcase=false, Gemini Key missing, Demo Token missing -> disabled & preserves missing-key message
+    delete process.env.GEMINI_API_KEY;
+    {
+      const app = await createApp({ skipVite: true, publicShowcaseMode: false, demoAccessToken: '' });
+      const srv = http.createServer(app);
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+      const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      try {
+        const h = (await (await fetch(`${url}/api/health`)).json()) as Record<string, unknown>;
+        assert.equal(h.apiKeyConfigured, false);
+        assert.equal(h.executionEnabled, false);
+        const exec = await fetch(`${url}/api/execute/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task: 'Explain MVCC' }),
+        });
+        const text = await exec.text();
+        assert.match(text, /GEMINI_API_KEY is not configured/);
+      } finally {
+        await new Promise<void>((r) => { srv.close(() => r()); srv.closeAllConnections?.(); });
+      }
+    }
+
+    // Case 4: publicShowcase=false, Gemini Key present, Demo Token MISSING in production -> FAIL CLOSED (403)
+    process.env.GEMINI_API_KEY = 'dummy-prod-key';
+    {
+      const app = await createApp({
+        skipVite: true,
+        publicShowcaseMode: false,
+        demoAccessToken: '',
+        pipelineExecutor: makeMockRunExecutor(),
+      });
+      const srv = http.createServer(app);
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+      const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      try {
+        const h = (await (await fetch(`${url}/api/health`)).json()) as Record<string, unknown>;
+        assert.equal(h.apiKeyConfigured, true);
+        assert.equal(h.executionEnabled, false);
+        assert.equal(h.demoTokenRequired, false);
+        assert.equal(h.demoTokenMissingInProduction, true);
+
+        const exec = await fetch(`${url}/api/execute/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task: 'Explain MVCC' }),
+        });
+        assert.equal(exec.status, 403);
+        const errBody = (await exec.json()) as { error: string };
+        assert.match(errBody.error, /VERILOOP_DEMO_ACCESS_TOKEN/);
+      } finally {
+        await new Promise<void>((r) => { srv.close(() => r()); srv.closeAllConnections?.(); });
+      }
+    }
+
+    // Case 5: publicShowcase=false, Gemini Key present, Demo Token configured -> valid token succeeds, invalid rejected
+    {
+      const app = await createApp({
+        skipVite: true,
+        publicShowcaseMode: false,
+        demoAccessToken: 'prod-valid-token',
+        pipelineExecutor: makeMockRunExecutor(),
+      });
+      const srv = http.createServer(app);
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+      const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      try {
+        const hText = await (await fetch(`${url}/api/health`)).text();
+        assert.equal(hText.includes('prod-valid-token'), false);
+        const h = JSON.parse(hText) as Record<string, unknown>;
+        assert.equal(h.executionEnabled, true);
+        assert.equal(h.demoTokenRequired, true);
+        assert.equal(h.demoTokenMissingInProduction, false);
+
+        const unauth = await fetch(`${url}/api/execute/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-demo-token': 'wrong-token' },
+          body: JSON.stringify({ task: 'Explain MVCC' }),
+        });
+        assert.equal(unauth.status, 401);
+
+        const auth = await fetch(`${url}/api/execute/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-demo-token': 'prod-valid-token' },
+          body: JSON.stringify({ task: 'Explain MVCC' }),
+        });
+        assert.equal(auth.status, 200);
+        const sse = await auth.text();
+        assert.match(sse, /"type":"run_complete"/);
+      } finally {
+        await new Promise<void>((r) => { srv.close(() => r()); srv.closeAllConnections?.(); });
+      }
+    }
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+  }
+});
+
+test('Phase 5A.1 (Proxy Trust Hardening): generic NODE_ENV=production defaults trust proxy to false while RENDER enables hop 1', async () => {
+  assert.equal(resolveTrustProxySetting(undefined, { NODE_ENV: 'production' }), false);
+  assert.equal(resolveTrustProxySetting(undefined, { NODE_ENV: 'production', RENDER: 'true' }), 1);
+  assert.equal(resolveTrustProxySetting(undefined, { NODE_ENV: 'production', TRUST_PROXY: '1' }), 1);
+  assert.equal(resolveTrustProxySetting(undefined, { RENDER: 'true', TRUST_PROXY: 'false' }), false);
+
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevRender = process.env.RENDER;
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.NODE_ENV = 'production';
+  delete process.env.RENDER;
+  process.env.GEMINI_API_KEY = 'dummy-key';
+
+  // Direct non-proxy production server: trust proxy is false -> spoofed X-Forwarded-For shares same IP bucket
+  const directApp = await createApp({
+    skipVite: true,
+    demoAccessToken: 'tok-123',
+    executeRateLimit: { windowMs: 60_000, maxRequests: 1 },
+    pipelineExecutor: async (input, emit) => {
+      const now = new Date().toISOString();
+      const run = {
+        id: 'run_direct',
+        task: input.task,
+        scenarioId: input.scenarioId,
+        scenarioLabel: input.scenarioLabel,
+        policy: input.policy,
+        startedAt: now,
+        completedAt: now,
+        status: 'APPROVED' as const,
+        finalDecision: 'APPROVED' as const,
+        safetyBlocked: false,
+        totalRevisions: 0,
+        iterations: [],
+        timeline: [],
+      };
+      emit({ type: 'run_complete', run });
+      return run;
+    },
+  });
+  const directSrv = http.createServer(directApp);
+  await new Promise<void>((r) => directSrv.listen(0, '127.0.0.1', () => r()));
+  const directUrl = `http://127.0.0.1:${(directSrv.address() as AddressInfo).port}`;
+
+  try {
+    const r1 = await fetch(`${directUrl}/api/execute/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-demo-token': 'tok-123',
+        'X-Forwarded-For': '198.51.100.1',
+      },
+      body: JSON.stringify({ task: 'Direct request 1' }),
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+
+    // Attacker changes spoofed X-Forwarded-For IP, still blocked by real socket IP (429)
+    const r2 = await fetch(`${directUrl}/api/execute/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-demo-token': 'tok-123',
+        'X-Forwarded-For': '198.51.100.2',
+      },
+      body: JSON.stringify({ task: 'Direct request 2 with spoofed header' }),
+    });
+    assert.equal(r2.status, 429);
+  } finally {
+    await new Promise<void>((r) => { directSrv.close(() => r()); directSrv.closeAllConnections?.(); });
+  }
+
+  // Render mode: RENDER=true -> trust proxy = 1 resolves rightmost Render hop, ignoring attacker leftmost entries
+  process.env.RENDER = 'true';
+  const renderApp = await createApp({
+    skipVite: true,
+    demoAccessToken: 'tok-123',
+    executeRateLimit: { windowMs: 60_000, maxRequests: 1 },
+    pipelineExecutor: async (input, emit) => {
+      const now = new Date().toISOString();
+      const run = {
+        id: 'run_render',
+        task: input.task,
+        scenarioId: input.scenarioId,
+        scenarioLabel: input.scenarioLabel,
+        policy: input.policy,
+        startedAt: now,
+        completedAt: now,
+        status: 'APPROVED' as const,
+        finalDecision: 'APPROVED' as const,
+        safetyBlocked: false,
+        totalRevisions: 0,
+        iterations: [],
+        timeline: [],
+      };
+      emit({ type: 'run_complete', run });
+      return run;
+    },
+  });
+  const renderSrv = http.createServer(renderApp);
+  await new Promise<void>((r) => renderSrv.listen(0, '127.0.0.1', () => r()));
+  const renderUrl = `http://127.0.0.1:${(renderSrv.address() as AddressInfo).port}`;
+
+  try {
+    // Real client IP is rightmost entry 203.0.113.50; attacker prepends fake 1.1.1.1
+    const rr1 = await fetch(`${renderUrl}/api/execute/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-demo-token': 'tok-123',
+        'X-Forwarded-For': '1.1.1.1, 203.0.113.50',
+      },
+      body: JSON.stringify({ task: 'Render request 1' }),
+    });
+    assert.equal(rr1.status, 200);
+    await rr1.text();
+
+    // Attacker prepends a different fake IP + 127.0.0.1 on the left, but rightmost Render hop stays 203.0.113.50 -> blocked (429)
+    const rr2 = await fetch(`${renderUrl}/api/execute/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-demo-token': 'tok-123',
+        'X-Forwarded-For': '127.0.0.1, 8.8.8.8, 203.0.113.50',
+      },
+      body: JSON.stringify({ task: 'Render request 2 spoof attempt' }),
+    });
+    assert.equal(rr2.status, 429);
+
+    // Fake leftmost 127.0.0.1 also cannot grant loopback history access or unauthenticated delete
+    const histRes = await fetch(`${renderUrl}/api/runs`, {
+      headers: { 'X-Forwarded-For': '127.0.0.1, 203.0.113.50' },
+    });
+    const histBody = (await histRes.json()) as { runs: unknown[] };
+    assert.deepEqual(histBody.runs, []);
+  } finally {
+    await new Promise<void>((r) => { renderSrv.close(() => r()); renderSrv.closeAllConnections?.(); });
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevRender === undefined) delete process.env.RENDER;
+    else process.env.RENDER = prevRender;
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+  }
 });

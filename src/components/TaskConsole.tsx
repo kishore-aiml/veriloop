@@ -1,12 +1,14 @@
 import { useState } from 'react';
-import { Play, SlidersHorizontal, Square } from 'lucide-react';
+import { Info, KeyRound, Play, SlidersHorizontal, Square } from 'lucide-react';
 import type { ApprovalGatePolicy, RunRecord, ScenarioPreset } from '../shared/types.ts';
 import { DEFAULT_APPROVAL_POLICY, DEMONSTRATION_SCENARIOS } from '../shared/scenarios.ts';
-import type { ExecutionRequestParams } from '../hooks/useEvaluationRunner.ts';
+import type { ExecutionRequestParams, HealthStatus, ServerHealth } from '../hooks/useEvaluationRunner.ts';
 
 interface TaskConsoleProps {
   isRunning: boolean;
   evaluatorMode: boolean;
+  health?: ServerHealth | null;
+  healthStatus?: HealthStatus;
   onExecute: (params: ExecutionRequestParams) => void;
   onCancel: () => void;
 }
@@ -14,6 +16,8 @@ interface TaskConsoleProps {
 export function TaskConsole({
   isRunning,
   evaluatorMode,
+  health,
+  healthStatus,
   onExecute,
   onCancel,
 }: TaskConsoleProps) {
@@ -27,6 +31,21 @@ export function TaskConsole({
   const [policy, setPolicy] = useState<ApprovalGatePolicy>(DEFAULT_APPROVAL_POLICY);
   const [showPolicyControls, setShowPolicyControls] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [demoAccessToken, setDemoAccessToken] = useState('');
+
+  const isPublicShowcase = Boolean(healthStatus === 'ready' && health?.publicShowcaseMode);
+  const isMissingKey = Boolean(healthStatus === 'ready' && health && !health.apiKeyConfigured);
+  const isMissingProdDemoToken = Boolean(
+    healthStatus === 'ready' &&
+      health &&
+      !isPublicShowcase &&
+      !isMissingKey &&
+      (health.demoTokenMissingInProduction || health.executionEnabled === false),
+  );
+  const liveExecutionDisabled = isPublicShowcase || isMissingKey || isMissingProdDemoToken;
+  const demoTokenRequired = Boolean(
+    healthStatus === 'ready' && health?.demoTokenRequired && !liveExecutionDisabled,
+  );
 
   const applyScenario = (scenario: ScenarioPreset) => {
     setSelectedScenario(scenario.id);
@@ -53,9 +72,23 @@ export function TaskConsole({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (liveExecutionDisabled) {
+      setValidationError(
+        isPublicShowcase
+          ? 'Live Gemini execution is disabled in public showcase mode.'
+          : isMissingProdDemoToken
+            ? 'Live Gemini execution is disabled in production because VERILOOP_DEMO_ACCESS_TOKEN is not configured.'
+            : 'Live execution is unavailable because GEMINI_API_KEY is not configured on the server.',
+      );
+      return;
+    }
     const trimmed = taskPrompt.trim();
     if (trimmed.length < 5) {
       setValidationError('Enter a task prompt of at least 5 characters before running.');
+      return;
+    }
+    if (demoTokenRequired && demoAccessToken.trim().length === 0) {
+      setValidationError('Enter a valid demo access token before running live execution.');
       return;
     }
     const preset = DEMONSTRATION_SCENARIOS.find(
@@ -67,6 +100,7 @@ export function TaskConsole({
       scenarioLabel: preset ? `${preset.code}: ${preset.title}` : 'Custom Task',
       initialDraftMode: preset ? preset.initialDraftMode : 'standard',
       policy,
+      demoAccessToken: demoTokenRequired ? demoAccessToken.trim() : undefined,
     });
   };
 
@@ -257,6 +291,47 @@ export function TaskConsole({
           className="mt-2 w-full rounded-md border border-[#24324D] bg-[#0B101B] px-3.5 py-2.5 text-sm text-[#EDF2FA] placeholder-[#5A6B88] focus:border-blue-500 focus:outline-none disabled:opacity-65"
         />
 
+        {liveExecutionDisabled && (
+          <div
+            role="status"
+            className="mt-3 flex items-start gap-2.5 rounded-md border border-amber-500/35 bg-amber-950/20 px-3.5 py-2.5 text-xs text-amber-100"
+          >
+            <Info className="h-4 w-4 shrink-0 text-amber-300 mt-0.5" aria-hidden="true" />
+            <p className="leading-relaxed">
+              {isPublicShowcase
+                ? 'Live Gemini API execution is disabled in public showcase mode. Scenario prompts remain inspectable below, and historical results plus the simulated lifecycle walkthrough are available on Product Overview.'
+                : isMissingProdDemoToken
+                  ? 'Live Gemini API execution is disabled in production because VERILOOP_DEMO_ACCESS_TOKEN is not configured on this server. Scenario prompts and Historical Validations remain inspectable.'
+                  : 'Live Gemini API execution is unavailable because GEMINI_API_KEY is not configured on this server. Add GEMINI_API_KEY locally or inspect Historical Validations on Product Overview.'}
+            </p>
+          </div>
+        )}
+
+        {demoTokenRequired && (
+          <div className="mt-3 rounded-md border border-[#24324D] bg-[#0B101B] px-3.5 py-2.5">
+            <label
+              htmlFor="demo-access-token-input"
+              className="flex items-center gap-1.5 text-xs font-medium text-[#CBD5E7]"
+            >
+              <KeyRound className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+              <span>Demo Access Token (Required on This Protected Server)</span>
+            </label>
+            <input
+              id="demo-access-token-input"
+              type="password"
+              autoComplete="off"
+              disabled={isRunning}
+              value={demoAccessToken}
+              onChange={(e) => {
+                setDemoAccessToken(e.target.value);
+                setValidationError(null);
+              }}
+              placeholder="Enter authorized session demo token (never stored in browser storage)"
+              className="mt-1.5 w-full rounded-md border border-[#24324D] bg-[#101726] px-3 py-1.5 text-xs text-[#EDF2FA] placeholder-[#6B7C99] focus:border-blue-500 focus:outline-none disabled:opacity-65"
+            />
+          </div>
+        )}
+
         {validationError && (
           <p role="alert" className="mt-2 text-xs text-red-400">
             {validationError}
@@ -265,7 +340,12 @@ export function TaskConsole({
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs text-[#7D8EA9]">
-            <span>Execution Mode: Live Gemini API (Server-Side)</span>
+            <span>
+              Execution Mode:{' '}
+              {liveExecutionDisabled
+                ? 'Live Gemini Disabled (Showcase / Missing Key)'
+                : 'Live Gemini API (Server-Side)'}
+            </span>
             <span aria-hidden="true" className="mx-2 text-[#334463]">
               ·
             </span>
@@ -285,10 +365,11 @@ export function TaskConsole({
             ) : (
               <button
                 type="submit"
-                className="inline-flex items-center gap-2 rounded-md bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
+                disabled={liveExecutionDisabled}
+                className="inline-flex items-center gap-2 rounded-md bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Run Evaluation</span>
+                <span>{liveExecutionDisabled ? 'Execution Disabled' : 'Run Evaluation'}</span>
               </button>
             )}
           </div>
